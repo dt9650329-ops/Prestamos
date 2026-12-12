@@ -1,7 +1,7 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
-import { getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, onAuthStateChanged, signOut, deleteUser }
+import { getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, reauthenticateWithPopup, onAuthStateChanged, signOut, deleteUser }
   from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
-import { getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc, collection, addDoc, onSnapshot, getDocs, writeBatch }
+import { getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc, collection, addDoc, onSnapshot, getDocs, writeBatch, arrayUnion, arrayRemove }
   from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 
 const firebaseConfig = {
@@ -16,8 +16,10 @@ const auth = getAuth(fb);
 const db = getFirestore(fb);
 const app = document.getElementById("app");
 const alertsEl = document.getElementById("alerts");
+const modalEl = document.getElementById("modal");
 
 let user = null, profile = null, events = [], clients = [], credits = [], unsubs = [], tab = "clientes", confirmDel = false, err = "", q = "";
+let editId = null, fotos = [], fotosUnsub = null, errShown = false;
 const now = new Date();
 let view = { y: now.getFullYear(), m: now.getMonth() }, sel = ds(now);
 
@@ -25,13 +27,26 @@ const $ = (id) => document.getElementById(id);
 function pad(n) { return String(n).padStart(2, "0"); }
 function ds(d) { return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()); }
 function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
+
+// La agenda es privada de cada usuario; clientes y créditos son compartidos entre todos los cobradores.
 const evCol = () => collection(db, "users", user.uid, "events");
-const cliCol = () => collection(db, "users", user.uid, "clientes");
-const credCol = () => collection(db, "users", user.uid, "creditos");
+const cliCol = () => collection(db, "clientes");
+const credCol = () => collection(db, "creditos");
+const fotosCol = (id) => collection(db, "clientes", id, "fotos");
+const cliDoc = (id) => doc(db, "clientes", id);
+const credDoc = (id) => doc(db, "creditos", id);
+
+const myName = () => (profile && profile.name) || (user && (user.displayName || user.email)) || "";
+const stamp = () => ({ actualizadoEn: Date.now(), actualizadoPor: user.uid, actualizadoPorName: myName() });
+const ini = (n) => String(n || "").trim().split(/\s+/).slice(0, 2).map((w) => w[0]).join("").toUpperCase();
+const fmtDate = (ms) => new Date(ms).toLocaleDateString("es-CO", { day: "2-digit", month: "2-digit", year: "numeric" });
+const who = (c) => c.actualizadoEn
+  ? "Actualizado " + fmtDate(c.actualizadoEn) + (c.actualizadoPorName ? " por " + c.actualizadoPorName : "")
+  : (c.creadoPorName ? "Registró " + c.creadoPorName : "");
 
 /* ---------- vistas ---------- */
 function loginView() {
-  app.innerHTML = '<section class="auth"><div class="hero"><div><h1>Cobrador</h1><p>Entra con tu cuenta de Google, regístrate como cobrador y lleva tus clientes y tus cobros en un solo lugar que solo tú ves.</p></div>' +
+  app.innerHTML = '<section class="auth"><div class="hero"><div><h1>Cobrador</h1><p>Entra con tu cuenta de Google y regístrate como cobrador. Todos los cobradores comparten la lista de clientes y créditos; tu agenda es solo tuya.</p></div>' +
     '<div class="mini"><b>Hoy</b><div><i></i>Cobrar a Juan Pérez, 9:00</div><div><i></i>Visita a María López, 15:30</div></div></div>' +
     '<div class="card" style="align-self:center"><h2 style="font-size:1.4rem">Empieza aquí</h2><p class="muted">Si es tu primera vez, te registraremos como cobrador al entrar.</p>' +
     '<button class="gbtn" data-act="google"><svg width="20" height="20" viewBox="0 0 48 48" aria-hidden="true"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9.1 3.6l6.8-6.8C35.8 2.4 30.3 0 24 0 14.6 0 6.5 5.4 2.6 13.2l7.9 6.1C12.4 13.6 17.7 9.5 24 9.5z"/><path fill="#4285F4" d="M46.5 24.5c0-1.6-.1-3.1-.4-4.5H24v9h12.7c-.6 3-2.3 5.5-4.8 7.2l7.6 5.9c4.4-4.1 7-10.1 7-17.6z"/><path fill="#FBBC05" d="M10.5 28.7a14.5 14.5 0 0 1 0-9.4l-7.9-6.1a24 24 0 0 0 0 21.6l7.9-6.1z"/><path fill="#34A853" d="M24 48c6.5 0 11.9-2.1 15.9-5.8l-7.6-5.9c-2.1 1.4-4.9 2.3-8.3 2.3-6.3 0-11.6-4.1-13.5-9.8l-7.9 6.1C6.5 42.6 14.6 48 24 48z"/></svg>Continuar con Google</button>' +
@@ -41,14 +56,14 @@ function loginView() {
 function profileForm(u, setup) {
   const n = events.length;
   let h = '<div class="card" style="max-width:560px"><h3>' + (setup ? "Regístrate como cobrador" : "Mi perfil") + "</h3>" +
-    (setup ? '<p class="muted">Confirma tus datos para empezar a registrar clientes.</p>' : '<p class="muted">Tienes ' + clients.length + " cliente" + (clients.length === 1 ? "" : "s") + " y " + n + " evento" + (n === 1 ? "" : "s") + ". Solo tú puedes verlos.</p>") +
+    (setup ? '<p class="muted">Confirma tus datos para empezar a registrar clientes.</p>' : '<p class="muted">Hay ' + clients.length + " cliente" + (clients.length === 1 ? "" : "s") + " compartido" + (clients.length === 1 ? "" : "s") + " con todos los cobradores. Tienes " + n + " evento" + (n === 1 ? "" : "s") + " en tu agenda, que solo tú puedes ver.</p>") +
     '<form id="pf"><label for="pn">Nombre completo</label><input id="pn" required maxlength="60" value="' + esc(u.name) + '"><label>Correo de Google</label><input value="' + esc(user.email) + '" disabled>' +
     '<div class="row"><div><label for="pp">Teléfono</label><input id="pp" type="tel" maxlength="20" value="' + esc(u.phone) + '"></div><div><label for="pc">Ciudad</label><input id="pc" maxlength="40" value="' + esc(u.city) + '"></div></div>' +
     '<label for="pb">Zona o ruta de cobro</label><textarea id="pb" maxlength="300">' + esc(u.bio) + '</textarea><p class="err" id="perr"></p>' +
     '<div class="acts"><button class="btn">' + (setup ? "Registrarme como cobrador" : "Guardar cambios") + '</button><button type="button" class="btn ghost" data-act="out">Cerrar sesión</button></div></form>';
   if (!setup) {
     h += confirmDel
-      ? '<p style="margin-top:20px"><b>¿Eliminar tu cuenta?</b> Se borrarán tu perfil y toda tu agenda.</p><div class="acts" style="margin-top:8px"><button class="btn danger" data-act="del-yes">Sí, eliminar</button><button class="btn ghost" data-act="del-no">Cancelar</button></div>'
+      ? '<p style="margin-top:20px"><b>¿Eliminar tu cuenta?</b> Se borrarán tu perfil y tu agenda. Los clientes y créditos son compartidos y se conservan para los demás cobradores.</p><div class="acts" style="margin-top:8px"><button class="btn danger" data-act="del-yes">Sí, eliminar</button><button class="btn ghost" data-act="del-no">Cancelar</button></div>'
       : '<p style="margin-top:20px"><button class="btn ghost" data-act="del">Eliminar mi cuenta</button></p>';
   }
   return h + "</div>";
@@ -56,8 +71,7 @@ function profileForm(u, setup) {
 
 function shell() {
   const u = profile;
-  const ini = u.name.trim().split(/\s+/).slice(0, 2).map((w) => w[0]).join("").toUpperCase();
-  const photo = user.photoURL ? '<img src="' + esc(user.photoURL) + '" alt="" referrerpolicy="no-referrer">' : esc(ini);
+  const photo = user.photoURL ? '<img src="' + esc(user.photoURL) + '" alt="" referrerpolicy="no-referrer">' : esc(ini(u.name));
   let h = '<div class="top"><div class="av" aria-hidden="true">' + photo + '</div><div class="sp"><h2>Hola, ' + esc(u.name.split(" ")[0]) + "</h2><small>" + esc(u.city || user.email) + "</small></div></div>" +
     '<div class="tabs" role="tablist"><button role="tab" data-tab="clientes" aria-selected="' + (tab === "clientes") + '">Clientes</button><button role="tab" data-tab="agenda" aria-selected="' + (tab === "agenda") + '">Agenda</button><button role="tab" data-tab="perfil" aria-selected="' + (tab === "perfil") + '">Perfil</button></div>';
   if (tab === "clientes") {
@@ -147,7 +161,8 @@ function paintCredits() {
   const el = $("credList"); if (!el) return;
   const done = (c) => (c.pagos || []).length >= c.cuotas;
   const act = credits.filter((c) => !done(c)), paid = credits.filter(done);
-  const row = (c, fin) => '<div class="ev"><div class="b"><b>' + esc(c.clienteName) + "</b><small>" + (fin ? "Pagó las " + c.cuotas + " cuotas" : (c.pagos || []).length + " de " + c.cuotas + " cuotas cobradas") + ", " + money(c.cuota) + " " + esc(c.freq) + "</small></div></div>";
+  const row = (c, fin) => '<div class="ev"><div class="b"><b>' + esc(c.clienteName) + "</b><small>" + (fin ? "Pagó las " + c.cuotas + " cuotas" : (c.pagos || []).length + " de " + c.cuotas + " cuotas cobradas") + ", " + money(c.cuota) + " " + esc(c.freq) + "</small>" +
+    (c.creadoPorName ? "<small>Abrió " + esc(c.creadoPorName) + "</small>" : "") + "</div></div>";
   el.innerHTML = '<p class="muted" style="margin:0 0 4px">Activos (' + act.length + ")</p>" + (act.length ? act.map((c) => row(c, false)).join("") : '<p class="muted">No hay créditos activos.</p>') +
     '<p class="muted" style="margin:16px 0 4px">Ya pagaron (' + paid.length + ")</p>" + (paid.length ? paid.map((c) => row(c, true)).join("") : '<p class="muted">Aún nadie ha terminado de pagar.</p>');
 }
@@ -168,34 +183,207 @@ function clientsView() {
     '<p style="margin:12px 0 0"><button class="btn">Guardar cliente</button></p></form></div>' + creditForm() + "</div></div>";
 }
 
+function cavHtml(c, big) {
+  return '<div class="cav' + (big ? " big" : "") + '"' + (big ? ' id="mav"' : ' aria-hidden="true"') + ">" + (c.foto ? '<img src="' + esc(c.foto) + '" alt="">' : esc(ini(c.name))) + "</div>";
+}
+
 function paintClients() {
   const list = $("cliList"); if (!list) return;
   const s = q.trim().toLowerCase();
   const rows = clients.filter((c) => !s || (c.name + " " + (c.phone || "")).toLowerCase().includes(s)).sort((a, b) => a.name.localeCompare(b.name, "es"));
   let h = rows.length ? "" : '<p class="muted">' + (clients.length ? "Ningún cliente coincide con tu búsqueda." : "Aún no tienes clientes. Agrega el primero.") + "</p>";
   rows.forEach((c) => {
-    const place = [c.address, c.barrio].filter(Boolean).join(", ");
-    h += '<div class="ev"><div class="b"><b>' + esc(c.name) + "</b>" + (place ? "<small>" + esc(place) + "</small>" : "") +
-      (c.phone ? '<small><a href="tel:' + esc(c.phone) + '">' + esc(c.phone) + "</a></small>" : "") + (c.note ? "<small>" + esc(c.note) + "</small>" : "") + "</div>" +
-      '<button class="ic" data-crm="' + c.id + '" aria-label="Eliminar cliente">✕</button></div>';
+    const place = [c.address, c.barrio].filter(Boolean).join(", "), meta = who(c);
+    h += '<div class="ev">' + cavHtml(c, false) + '<div class="b"><b>' + esc(c.name) + "</b>" + (place ? "<small>" + esc(place) + "</small>" : "") +
+      (c.phone ? '<small><a href="tel:' + esc(c.phone) + '">' + esc(c.phone) + "</a></small>" : "") + (c.note ? "<small>" + esc(c.note) + "</small>" : "") +
+      (meta ? "<small>" + esc(meta) + "</small>" : "") + "</div>" +
+      '<button class="ic" data-cedit="' + c.id + '">Editar</button>' +
+      (c.creadoPor === user.uid ? '<button class="ic" data-crm="' + c.id + '" aria-label="Eliminar cliente">✕</button>' : "") + "</div>";
   });
   list.innerHTML = h;
   paintCredSelect(); paintCredits();
 }
 
+/* ---------- editar cliente y fotos ---------- */
+function loadImg(file) {
+  return new Promise((res, rej) => {
+    const u = URL.createObjectURL(file), i = new Image();
+    i.onload = () => { URL.revokeObjectURL(u); res(i); };
+    i.onerror = () => { URL.revokeObjectURL(u); rej(new Error("img")); };
+    i.src = u;
+  });
+}
+
+// Reduce la foto para que quepa en Firestore (máx. ~1 MB por documento) y no gaste datos del celular.
+async function shrink(file, side, q0) {
+  const img = await loadImg(file);
+  const k = Math.min(1, side / Math.max(img.naturalWidth, img.naturalHeight));
+  const w = Math.max(1, Math.round(img.naturalWidth * k)), h = Math.max(1, Math.round(img.naturalHeight * k));
+  const cv = document.createElement("canvas"); cv.width = w; cv.height = h;
+  const cx = cv.getContext("2d"); cx.fillStyle = "#fff"; cx.fillRect(0, 0, w, h); cx.drawImage(img, 0, 0, w, h);
+  let ql = q0, out = cv.toDataURL("image/jpeg", ql);
+  while (out.length > 700000 && ql > 0.35) { ql -= 0.1; out = cv.toDataURL("image/jpeg", ql); }
+  return out;
+}
+
+function paintMav() {
+  const c = clients.find((x) => x.id === editId), el = $("mav"); if (!c || !el) return;
+  el.innerHTML = c.foto ? '<img src="' + esc(c.foto) + '" alt="Foto de perfil">' : esc(ini(c.name));
+}
+
+function paintFotos() {
+  const el = $("gal"); if (!el) return;
+  el.innerHTML = fotos.length
+    ? fotos.map((p) => '<div class="ph"><button type="button" class="phb" data-ph="' + p.id + '" aria-label="Ver foto"><img src="' + esc(p.data) + '" alt="Foto del cliente"></button><button type="button" class="ic x" data-phrm="' + p.id + '" aria-label="Eliminar foto">✕</button></div>').join("")
+    : '<p class="muted" style="grid-column:1/-1;margin:0">Aún no hay fotos.</p>';
+}
+
+function paintXcred() {
+  const el = $("xcred"); if (!el || !editId) return;
+  const mine = credits.filter((c) => c.clienteId === editId);
+  el.innerHTML = mine.length ? mine.map((c) => {
+    const n = (c.pagos || []).length;
+    return '<div class="ev"><div class="b"><b>Préstamo ' + money(c.monto) + "</b><small>" + (n >= c.cuotas ? "Pagó las " + c.cuotas + " cuotas" : n + " de " + c.cuotas + " cuotas cobradas") + ", " + money(c.cuota) + " " + esc(c.freq) + "</small></div></div>";
+  }).join("") : '<p class="muted" style="margin:0">Todavía no tiene créditos.</p>';
+}
+
+function openClient(id) {
+  const c = clients.find((x) => x.id === id); if (!c) return;
+  if (fotosUnsub) fotosUnsub();
+  editId = id; fotos = [];
+  modalEl.innerHTML = '<div class="sheet" role="dialog" aria-modal="true" aria-labelledby="mt">' +
+    '<div class="mh"><h3 id="mt">Datos del cliente</h3><button type="button" class="ic" data-m="close" aria-label="Cerrar">✕</button></div>' +
+    '<div class="pr">' + cavHtml(c, true) + '<div><label class="btn ghost fl" for="xf">Cambiar foto de perfil</label><input id="xf" type="file" accept="image/*" hidden></div></div>' +
+    '<form id="xform"><label for="xn">Nombre completo</label><input id="xn" required maxlength="60" value="' + esc(c.name) + '">' +
+    '<div class="row"><div><label for="xp">Teléfono</label><input id="xp" type="tel" maxlength="20" value="' + esc(c.phone) + '"></div><div><label for="xb">Barrio</label><input id="xb" maxlength="40" value="' + esc(c.barrio) + '"></div></div>' +
+    '<label for="xa">Dirección</label><input id="xa" maxlength="100" value="' + esc(c.address) + '"><label for="xno">Nota (opcional)</label><input id="xno" maxlength="140" value="' + esc(c.note) + '">' +
+    '<p class="err" id="xerr" role="alert"></p><div class="acts" style="margin-top:8px"><button class="btn">Guardar cambios</button><button type="button" class="btn ghost" data-m="close">Cerrar</button></div>' +
+    '<p class="muted" style="margin:8px 0 0;font-size:.85rem">' + esc(who(c)) + "</p></form>" +
+    '<h3 style="margin-top:22px;font-size:1.05rem">Fotos</h3><p class="muted" style="margin:4px 0 10px">Casa, negocio, documento… (máximo 10)</p><div class="gal" id="gal"></div>' +
+    '<label class="btn ghost fl" for="xg" style="margin-top:12px">Agregar fotos</label><input id="xg" type="file" accept="image/*" multiple hidden>' +
+    '<p class="muted" id="gmsg" role="status" style="margin:8px 0 0"></p><p class="err" id="gerr" role="alert"></p>' +
+    '<h3 style="margin-top:22px;font-size:1.05rem">Créditos</h3><div id="xcred"></div></div>';
+  modalEl.hidden = false; document.body.classList.add("lock");
+  paintFotos(); paintXcred();
+  fotosUnsub = onSnapshot(fotosCol(id), (s) => {
+    fotos = s.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+    paintFotos();
+  }, () => { const e = $("gerr"); if (e) e.textContent = "No se pudieron cargar las fotos."; });
+}
+
+function closeClient() {
+  if (fotosUnsub) fotosUnsub();
+  fotosUnsub = null; editId = null; fotos = [];
+  modalEl.innerHTML = ""; modalEl.hidden = true;
+  document.body.classList.remove("lock");
+}
+
+function showLb(src) {
+  const d = document.createElement("div"); d.className = "lb";
+  d.innerHTML = '<img alt="Foto ampliada">';
+  d.querySelector("img").src = src;
+  d.onclick = () => d.remove();
+  modalEl.appendChild(d);
+}
+
+async function deleteClient(id) {
+  if (credits.some((x) => x.clienteId === id)) { note("Este cliente tiene créditos, así que no se puede eliminar."); return; }
+  if (!confirm("¿Eliminar este cliente y sus fotos?")) return;
+  try {
+    const s = await getDocs(fotosCol(id)), b = writeBatch(db);
+    s.forEach((d) => b.delete(d.ref));
+    b.delete(cliDoc(id));
+    await b.commit();
+  } catch (e) { note("No se pudo eliminar el cliente."); }
+}
+
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && editId) { const lb = modalEl.querySelector(".lb"); if (lb) lb.remove(); else closeClient(); } });
+
+modalEl.addEventListener("click", (ev) => {
+  if (ev.target === modalEl) { closeClient(); return; }
+  const b = ev.target.closest("button"); if (!b) return;
+  const d = b.dataset;
+  if (d.m === "close") closeClient();
+  else if (d.ph) { const p = fotos.find((x) => x.id === d.ph); if (p) showLb(p.data); }
+  else if (d.phrm) {
+    if (confirm("¿Eliminar esta foto?")) deleteDoc(doc(db, "clientes", editId, "fotos", d.phrm)).catch(() => { const e = $("gerr"); if (e) e.textContent = "No se pudo eliminar la foto."; });
+  }
+});
+
+modalEl.addEventListener("change", async (ev) => {
+  const t = ev.target, id = editId;
+  if (!id || !t.files || !t.files.length) return;
+  const files = Array.from(t.files); t.value = "";
+  const ok = (m) => { if (editId === id && $("gmsg")) $("gmsg").textContent = m; };
+  const bad = (m) => { if (editId === id && $("gerr")) $("gerr").textContent = m; };
+  bad("");
+  try {
+    if (t.id === "xf") {
+      ok("Guardando foto de perfil…");
+      const data = await shrink(files[0], 200, 0.75);
+      await updateDoc(cliDoc(id), { foto: data, ...stamp() });
+      ok("Foto de perfil actualizada.");
+    } else if (t.id === "xg") {
+      const room = 10 - fotos.length;
+      if (room <= 0) { bad("Ya hay 10 fotos. Elimina alguna para agregar otra."); return; }
+      const list = files.slice(0, room);
+      for (let i = 0; i < list.length; i++) {
+        ok("Subiendo foto " + (i + 1) + " de " + list.length + "…");
+        const data = await shrink(list[i], 900, 0.7);
+        await addDoc(fotosCol(id), { data, createdAt: Date.now(), por: user.uid, porName: myName() });
+      }
+      await updateDoc(cliDoc(id), stamp());
+      ok(files.length > list.length ? "Se subieron " + list.length + " fotos (el máximo es 10)." : "Listo.");
+    }
+  } catch (e) { ok(""); bad("No se pudo subir la foto. Inténtalo de nuevo."); }
+});
+
+/* ---------- datos en tiempo real ---------- */
+function snapErr() {
+  if (errShown) return;
+  errShown = true;
+  note("No se pudieron cargar los datos. Revisa tu conexión y las reglas de Firestore.");
+}
+
 function listen() {
   unsubs = [
-    onSnapshot(evCol(), (snap) => { events = snap.docs.map((d) => ({ id: d.id, ...d.data() })); paintCal(); paintDay(); check(); }),
-    onSnapshot(cliCol(), (snap) => { clients = snap.docs.map((d) => ({ id: d.id, ...d.data() })); paintClients(); }),
-    onSnapshot(credCol(), (snap) => { credits = snap.docs.map((d) => ({ id: d.id, ...d.data() })); paintCal(); paintDay(); paintCredits(); })
+    onSnapshot(evCol(), (snap) => { events = snap.docs.map((d) => ({ id: d.id, ...d.data() })); paintCal(); paintDay(); check(); }, snapErr),
+    onSnapshot(cliCol(), (snap) => {
+      clients = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
+      paintClients();
+      if (editId) { if (clients.some((c) => c.id === editId)) paintMav(); else closeClient(); }
+    }, snapErr),
+    onSnapshot(credCol(), (snap) => { credits = snap.docs.map((d) => ({ id: d.id, ...d.data() })); paintCal(); paintDay(); paintCredits(); paintXcred(); }, snapErr)
   ];
+}
+
+// Pasa los clientes y créditos que antes eran privados (users/{uid}/clientes y /creditos) a la lista compartida.
+async function migrar() {
+  if (!profile || profile.migrado) return;
+  try {
+    const sc = await getDocs(collection(db, "users", user.uid, "clientes")), sk = await getDocs(collection(db, "users", user.uid, "creditos"));
+    const ops = [];
+    sc.forEach((d) => ops.push(["clientes", d]));
+    sk.forEach((d) => ops.push(["creditos", d]));
+    for (let i = 0; i < ops.length; i += 200) {
+      const b = writeBatch(db);
+      ops.slice(i, i + 200).forEach(([col, d]) => {
+        b.set(doc(db, col, d.id), { ...d.data(), creadoPor: user.uid, creadoPorName: myName() });
+        b.delete(d.ref);
+      });
+      await b.commit();
+    }
+    await updateDoc(doc(db, "users", user.uid), { migrado: true });
+    profile.migrado = true;
+  } catch (e) { console.error("No se pudo migrar:", e); }
 }
 
 /* ---------- sesión ---------- */
 onAuthStateChanged(auth, async (u) => {
   user = u;
   unsubs.forEach((f) => f()); unsubs = [];
-  events = []; clients = []; credits = []; profile = null; alertsEl.innerHTML = "";
+  closeClient();
+  events = []; clients = []; credits = []; profile = null; errShown = false; alertsEl.innerHTML = "";
   if (!u) { loginView(); return; }
   try {
     const s = await getDoc(doc(db, "users", u.uid));
@@ -204,6 +392,7 @@ onAuthStateChanged(auth, async (u) => {
       return;
     }
     profile = s.data();
+    await migrar();
     listen();
     shell();
   } catch (e) {
@@ -249,16 +438,30 @@ function check() {
 setInterval(check, 20000);
 
 /* ---------- eventos de la interfaz ---------- */
+// Borra solo lo privado (perfil y agenda). Los clientes y créditos son de todos y se conservan.
+// Primero confirma la identidad: así, si Google la pide, no se pierde nada a medias.
 async function deleteAccount() {
   try {
-    const snap = await getDocs(evCol()), snapC = await getDocs(cliCol()), snapK = await getDocs(credCol()), b = writeBatch(db);
-    snap.forEach((d) => b.delete(d.ref)); snapC.forEach((d) => b.delete(d.ref)); snapK.forEach((d) => b.delete(d.ref));
-    b.delete(doc(db, "users", user.uid));
-    await b.commit();
+    const provider = new GoogleAuthProvider();
+    provider.setCustomParameters({ prompt: "select_account" });
+    await reauthenticateWithPopup(auth.currentUser, provider);
+    const snap = await getDocs(evCol()), refs = [];
+    snap.forEach((d) => refs.push(d.ref));
+    refs.push(doc(db, "users", user.uid));
+    unsubs.forEach((f) => f()); unsubs = [];
+    for (let i = 0; i < refs.length; i += 400) {
+      const b = writeBatch(db);
+      refs.slice(i, i + 400).forEach((r) => b.delete(r));
+      await b.commit();
+    }
     await deleteUser(auth.currentUser);
   } catch (e) {
     confirmDel = false;
-    if (profile) { shell(); note(e.code === "auth/requires-recent-login" ? "Por seguridad, cierra sesión, vuelve a entrar con Google e inténtalo otra vez." : "No se pudo eliminar la cuenta. Inténtalo de nuevo."); }
+    if (profile) {
+      if (!unsubs.length) listen();
+      shell();
+      note(e.code === "auth/popup-closed-by-user" || e.code === "auth/cancelled-popup-request" ? "No se eliminó la cuenta." : "No se pudo eliminar la cuenta. Inténtalo de nuevo.");
+    }
   }
 }
 
@@ -279,16 +482,18 @@ app.addEventListener("click", async (ev) => {
   else if (d.day) { sel = d.day; paintCal(); paintDay(); }
   else if (d.done) { const e = events.find((x) => x.id === d.done); if (e) updateDoc(doc(db, "users", user.uid, "events", e.id), { done: !e.done }); }
   else if (d.rm) deleteDoc(doc(db, "users", user.uid, "events", d.rm));
-  else if (d.crm) { if (confirm("¿Eliminar este cliente?")) deleteDoc(doc(db, "users", user.uid, "clientes", d.crm)); }
+  else if (d.cedit) openClient(d.cedit);
+  else if (d.crm) deleteClient(d.crm);
   else if (d.pay) {
     const c = credits.find((x) => x.id === d.pay);
-    if (c) { const p = c.pagos || []; updateDoc(doc(db, "users", user.uid, "creditos", c.id), { pagos: p.includes(sel) ? p.filter((x) => x !== sel) : p.concat(sel) }); }
+    if (c) {
+      const paid = (c.pagos || []).includes(sel);
+      updateDoc(credDoc(c.id), { pagos: paid ? arrayRemove(sel) : arrayUnion(sel) }).catch(() => note("No se pudo registrar el cobro. Inténtalo de nuevo."));
+    }
   }
 });
 
-app.addEventListener("submit", async (ev) => {
-  ev.preventDefault();
-  const f = ev.target.id;
+async function handleForm(f) {
   if (f === "pf") {
     const data = { name: $("pn").value.trim(), phone: $("pp").value.trim(), city: $("pc").value.trim(), bio: $("pb").value.trim(), role: "cobrador" };
     try {
@@ -309,7 +514,7 @@ app.addEventListener("submit", async (ev) => {
     } catch (e) { note("No se pudo guardar el evento. Inténtalo de nuevo."); }
   } else if (f === "cliForm") {
     try {
-      await addDoc(cliCol(), { name: $("cn").value.trim(), phone: $("cp").value.trim(), barrio: $("cb").value.trim(), address: $("ca").value.trim(), note: $("cno").value.trim(), createdAt: Date.now() });
+      await addDoc(cliCol(), { name: $("cn").value.trim(), phone: $("cp").value.trim(), barrio: $("cb").value.trim(), address: $("ca").value.trim(), note: $("cno").value.trim(), createdAt: Date.now(), creadoPor: user.uid, creadoPorName: myName() });
       ["cn", "cp", "cb", "ca", "cno"].forEach((i) => { $(i).value = ""; });
       note("Cliente guardado.");
     } catch (e) { note("No se pudo guardar el cliente. Inténtalo de nuevo."); }
@@ -321,16 +526,38 @@ app.addEventListener("submit", async (ev) => {
       else {
         name = $("kn").value.trim();
         if (!name) { $("kerr").textContent = "Escribe el nombre del cliente nuevo."; return; }
-        const r = await addDoc(cliCol(), { name, phone: $("kp").value.trim(), barrio: $("kb").value.trim(), address: "", note: "", createdAt: Date.now() });
+        const r = await addDoc(cliCol(), { name, phone: $("kp").value.trim(), barrio: $("kb").value.trim(), address: "", note: "", createdAt: Date.now(), creadoPor: user.uid, creadoPorName: myName() });
         id = r.id;
       }
-      await addDoc(credCol(), { clienteId: id, clienteName: name, monto: +$("km").value, cuota: +$("kq").value, cuotas: +$("kt").value, freq: $("kf").value, inicio: $("ki").value, pagos: [], createdAt: Date.now() });
+      await addDoc(credCol(), { clienteId: id, clienteName: name, monto: +$("km").value, cuota: +$("kq").value, cuotas: +$("kt").value, freq: $("kf").value, inicio: $("ki").value, pagos: [], createdAt: Date.now(), creadoPor: user.uid, creadoPorName: myName() });
       ["km", "kq", "kt", "kn", "kp", "kb"].forEach((i) => { $(i).value = ""; });
       $("kerr").textContent = "";
       note("Crédito abierto para " + name + ".");
     } catch (e) { note("No se pudo abrir el crédito. Inténtalo de nuevo."); }
+  } else if (f === "xform") {
+    const id = editId; if (!id) return;
+    const name = $("xn").value.trim();
+    if (!name) { $("xerr").textContent = "Escribe el nombre del cliente."; return; }
+    try {
+      const b = writeBatch(db);
+      b.update(cliDoc(id), { name, phone: $("xp").value.trim(), barrio: $("xb").value.trim(), address: $("xa").value.trim(), note: $("xno").value.trim(), ...stamp() });
+      credits.filter((c) => c.clienteId === id && c.clienteName !== name).forEach((c) => b.update(credDoc(c.id), { clienteName: name }));
+      await b.commit();
+      closeClient();
+      note("Cliente actualizado.");
+    } catch (e) { const x = $("xerr"); if (x) x.textContent = "No se pudo guardar. Revisa tu conexión e inténtalo de nuevo."; }
   }
-});
+}
+
+// Desactiva el botón mientras guarda, para que un doble toque no duplique registros.
+async function onSubmit(ev) {
+  ev.preventDefault();
+  const btn = ev.submitter;
+  if (btn) btn.disabled = true;
+  try { await handleForm(ev.target.id); } finally { if (btn) btn.disabled = false; }
+}
+app.addEventListener("submit", onSubmit);
+modalEl.addEventListener("submit", onSubmit);
 
 app.addEventListener("change", (ev) => { if (ev.target.id === "kc") paintCredSelect(); });
 
