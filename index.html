@@ -72,6 +72,11 @@ textarea{min-height:80px;resize:vertical}
 </head>
 <body>
 <div class="wrap"><div class="alerts" id="alerts" role="status" aria-live="polite"></div><main id="app"><p class="muted">Cargando…</p></main></div>
+<script src="https://cdn.jsdelivr.net/npm/eruda@3.4.1"></script>
+<script>
+eruda.init();
+addEventListener("error", function (e) { var t = e.target; if (t && (t.src || t.href)) console.error("No cargó: " + (t.src || t.href)); }, true);
+</script>
 <script type="module" src="index.js"></script>
 </body>
 </html>
