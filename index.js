@@ -17,7 +17,7 @@ const db = getFirestore(fb);
 const app = document.getElementById("app");
 const alertsEl = document.getElementById("alerts");
 
-let user = null, profile = null, events = [], clients = [], unsubs = [], tab = "clientes", confirmDel = false, err = "", q = "";
+let user = null, profile = null, events = [], clients = [], credits = [], unsubs = [], tab = "clientes", confirmDel = false, err = "", q = "";
 const now = new Date();
 let view = { y: now.getFullYear(), m: now.getMonth() }, sel = ds(now);
 
@@ -27,6 +27,7 @@ function ds(d) { return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pa
 function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
 const evCol = () => collection(db, "users", user.uid, "events");
 const cliCol = () => collection(db, "users", user.uid, "clientes");
+const credCol = () => collection(db, "users", user.uid, "creditos");
 
 /* ---------- vistas ---------- */
 function loginView() {
@@ -79,7 +80,7 @@ function paintCal() {
   ["Lun", "Mar", "Mié", "Jue", "Vie", "Sáb", "Dom"].forEach((d) => { h += '<div class="wd">' + d + "</div>"; });
   for (let i = 0; i < off; i++) h += "<div></div>";
   for (let d = 1; d <= days; d++) {
-    const k = y + "-" + pad(m + 1) + "-" + pad(d), has = events.some((e) => e.date === k);
+    const k = y + "-" + pad(m + 1) + "-" + pad(d), has = events.some((e) => e.date === k) || dueOn(k).length > 0;
     h += '<button class="day' + (k === today ? " today" : "") + (k === sel ? " sel" : "") + (has ? " has" : "") + '" data-day="' + k + '" aria-label="' + d + (has ? ", con eventos" : "") + '">' + d + "</button>";
   }
   el.innerHTML = h + "</div>";
@@ -102,15 +103,69 @@ function paintDay() {
       (e.remind !== null && e.remind !== undefined ? "<small>Recordatorio: " + remindText(e.remind) + "</small>" : "") + "</div>" +
       '<button class="ic" data-done="' + e.id + '">' + (e.done ? "Reabrir" : "Listo") + '</button><button class="ic" data-rm="' + e.id + '" aria-label="Eliminar evento">✕</button></div>';
   });
-  list.innerHTML = h;
+  list.innerHTML = dueHtml() + h;
+}
+
+const STEP = { diario: 1, semanal: 7, quincenal: 15 };
+const money = (n) => "$" + Number(n || 0).toLocaleString("es-CO");
+function dayNum(k) { const p = k.split("-"); return Math.round(new Date(+p[0], +p[1] - 1, +p[2]).getTime() / 86400000); }
+function isDue(c, k) {
+  const n = dayNum(k), s = dayNum(c.inicio);
+  if (n < s) return false;
+  if (c.freq === "diario") {
+    if ((n + 4) % 7 === 0) return false;
+    let cnt = 0;
+    for (let i = s; i < n; i++) if ((i + 4) % 7 !== 0) cnt++;
+    return cnt < c.cuotas;
+  }
+  const st = STEP[c.freq], d = n - s;
+  return !!st && d % st === 0 && d / st < c.cuotas;
+}
+function dueOn(k) { return credits.filter((c) => isDue(c, k) && ((c.pagos || []).length < c.cuotas || (c.pagos || []).includes(k))); }
+function dueHtml() {
+  const due = dueOn(sel);
+  if (!due.length) return "";
+  let h = '<h3 style="font-size:1.05rem;margin:4px 0 0">A cobrar (' + due.length + ")</h3>";
+  due.forEach((c) => {
+    const paid = (c.pagos || []).includes(sel);
+    h += '<div class="ev' + (paid ? " done" : "") + '"><div class="b"><b>' + esc(c.clienteName) + "</b><small>Cuota " + money(c.cuota) + ", paga " + esc(c.freq) + "</small></div>" +
+      '<button class="ic" data-pay="' + c.id + '">' + (paid ? "Reabrir" : "Cobrado") + "</button></div>";
+  });
+  return h;
+}
+
+function creditForm() {
+  return '<div class="card"><h3>Abrir crédito</h3><form id="credForm"><label for="kc">Cliente</label><select id="kc"></select>' +
+    '<div id="newCli"><label for="kn">Nombre del cliente nuevo</label><input id="kn" maxlength="60"><div class="row"><div><label for="kp">Teléfono</label><input id="kp" type="tel" maxlength="20"></div><div><label for="kb">Barrio</label><input id="kb" maxlength="40"></div></div></div>' +
+    '<div class="row"><div><label for="km">Monto prestado</label><input id="km" type="number" min="1" step="any" inputmode="numeric" required></div><div><label for="kq">Valor de la cuota</label><input id="kq" type="number" min="1" step="any" inputmode="numeric" required></div></div>' +
+    '<div class="row"><div><label for="kt">Número de cuotas</label><input id="kt" type="number" min="1" step="1" inputmode="numeric" required></div><div><label for="kf">¿Cómo paga?</label><select id="kf"><option value="diario">Diario</option><option value="semanal">Semanal</option><option value="quincenal">Quincenal</option></select></div></div>' +
+    '<label for="ki">Primer cobro</label><input id="ki" type="date" required value="' + ds(new Date()) + '">' +
+    '<p class="err" id="kerr"></p><p style="margin:12px 0 0"><button class="btn">Abrir crédito</button></p></form></div>';
+}
+
+function paintCredits() {
+  const el = $("credList"); if (!el) return;
+  const done = (c) => (c.pagos || []).length >= c.cuotas;
+  const act = credits.filter((c) => !done(c)), paid = credits.filter(done);
+  const row = (c, fin) => '<div class="ev"><div class="b"><b>' + esc(c.clienteName) + "</b><small>" + (fin ? "Pagó las " + c.cuotas + " cuotas" : (c.pagos || []).length + " de " + c.cuotas + " cuotas cobradas") + ", " + money(c.cuota) + " " + esc(c.freq) + "</small></div></div>";
+  el.innerHTML = '<p class="muted" style="margin:0 0 4px">Activos (' + act.length + ")</p>" + (act.length ? act.map((c) => row(c, false)).join("") : '<p class="muted">No hay créditos activos.</p>') +
+    '<p class="muted" style="margin:16px 0 4px">Ya pagaron (' + paid.length + ")</p>" + (paid.length ? paid.map((c) => row(c, true)).join("") : '<p class="muted">Aún nadie ha terminado de pagar.</p>');
+}
+
+function paintCredSelect() {
+  const sl = $("kc"); if (!sl) return;
+  const cur = sl.value;
+  sl.innerHTML = '<option value="">Cliente nuevo</option>' + clients.slice().sort((a, b) => a.name.localeCompare(b.name, "es")).map((c) => '<option value="' + c.id + '">' + esc(c.name) + "</option>").join("");
+  if (cur && clients.some((c) => c.id === cur)) sl.value = cur;
+  $("newCli").style.display = sl.value ? "none" : "";
 }
 
 function clientsView() {
-  return '<div class="main"><div class="card"><h3>Clientes</h3><label for="cq">Buscar</label><input id="cq" placeholder="Nombre o teléfono" value="' + esc(q) + '"><div id="cliList" style="margin-top:8px"></div></div>' +
-    '<div class="card"><h3>Nuevo cliente</h3><form id="cliForm"><label for="cn">Nombre completo</label><input id="cn" required maxlength="60">' +
+  return '<div class="main"><div style="display:grid;gap:16px;align-content:start"><div class="card"><h3>Clientes</h3><label for="cq">Buscar</label><input id="cq" placeholder="Nombre o teléfono" value="' + esc(q) + '"><div id="cliList" style="margin-top:8px"></div></div><div class="card"><h3>Créditos</h3><div id="credList"></div></div></div>' +
+    '<div style="display:grid;gap:16px"><div class="card"><h3>Nuevo cliente</h3><form id="cliForm"><label for="cn">Nombre completo</label><input id="cn" required maxlength="60">' +
     '<div class="row"><div><label for="cp">Teléfono</label><input id="cp" type="tel" maxlength="20"></div><div><label for="cb">Barrio</label><input id="cb" maxlength="40"></div></div>' +
     '<label for="ca">Dirección</label><input id="ca" maxlength="100"><label for="cno">Nota (opcional)</label><input id="cno" maxlength="140">' +
-    '<p style="margin:12px 0 0"><button class="btn">Guardar cliente</button></p></form></div></div>';
+    '<p style="margin:12px 0 0"><button class="btn">Guardar cliente</button></p></form></div>' + creditForm() + "</div></div>";
 }
 
 function paintClients() {
@@ -125,12 +180,14 @@ function paintClients() {
       '<button class="ic" data-crm="' + c.id + '" aria-label="Eliminar cliente">✕</button></div>';
   });
   list.innerHTML = h;
+  paintCredSelect(); paintCredits();
 }
 
 function listen() {
   unsubs = [
     onSnapshot(evCol(), (snap) => { events = snap.docs.map((d) => ({ id: d.id, ...d.data() })); paintCal(); paintDay(); check(); }),
-    onSnapshot(cliCol(), (snap) => { clients = snap.docs.map((d) => ({ id: d.id, ...d.data() })); paintClients(); })
+    onSnapshot(cliCol(), (snap) => { clients = snap.docs.map((d) => ({ id: d.id, ...d.data() })); paintClients(); }),
+    onSnapshot(credCol(), (snap) => { credits = snap.docs.map((d) => ({ id: d.id, ...d.data() })); paintCal(); paintDay(); paintCredits(); })
   ];
 }
 
@@ -138,7 +195,7 @@ function listen() {
 onAuthStateChanged(auth, async (u) => {
   user = u;
   unsubs.forEach((f) => f()); unsubs = [];
-  events = []; clients = []; profile = null; alertsEl.innerHTML = "";
+  events = []; clients = []; credits = []; profile = null; alertsEl.innerHTML = "";
   if (!u) { loginView(); return; }
   try {
     const s = await getDoc(doc(db, "users", u.uid));
@@ -194,8 +251,8 @@ setInterval(check, 20000);
 /* ---------- eventos de la interfaz ---------- */
 async function deleteAccount() {
   try {
-    const snap = await getDocs(evCol()), snapC = await getDocs(cliCol()), b = writeBatch(db);
-    snap.forEach((d) => b.delete(d.ref)); snapC.forEach((d) => b.delete(d.ref));
+    const snap = await getDocs(evCol()), snapC = await getDocs(cliCol()), snapK = await getDocs(credCol()), b = writeBatch(db);
+    snap.forEach((d) => b.delete(d.ref)); snapC.forEach((d) => b.delete(d.ref)); snapK.forEach((d) => b.delete(d.ref));
     b.delete(doc(db, "users", user.uid));
     await b.commit();
     await deleteUser(auth.currentUser);
@@ -223,6 +280,10 @@ app.addEventListener("click", async (ev) => {
   else if (d.done) { const e = events.find((x) => x.id === d.done); if (e) updateDoc(doc(db, "users", user.uid, "events", e.id), { done: !e.done }); }
   else if (d.rm) deleteDoc(doc(db, "users", user.uid, "events", d.rm));
   else if (d.crm) { if (confirm("¿Eliminar este cliente?")) deleteDoc(doc(db, "users", user.uid, "clientes", d.crm)); }
+  else if (d.pay) {
+    const c = credits.find((x) => x.id === d.pay);
+    if (c) { const p = c.pagos || []; updateDoc(doc(db, "users", user.uid, "creditos", c.id), { pagos: p.includes(sel) ? p.filter((x) => x !== sel) : p.concat(sel) }); }
+  }
 });
 
 app.addEventListener("submit", async (ev) => {
@@ -252,7 +313,25 @@ app.addEventListener("submit", async (ev) => {
       ["cn", "cp", "cb", "ca", "cno"].forEach((i) => { $(i).value = ""; });
       note("Cliente guardado.");
     } catch (e) { note("No se pudo guardar el cliente. Inténtalo de nuevo."); }
+  } else if (f === "credForm") {
+    const sv = $("kc").value;
+    try {
+      let id = sv, name = "";
+      if (sv) name = (clients.find((c) => c.id === sv) || {}).name || "";
+      else {
+        name = $("kn").value.trim();
+        if (!name) { $("kerr").textContent = "Escribe el nombre del cliente nuevo."; return; }
+        const r = await addDoc(cliCol(), { name, phone: $("kp").value.trim(), barrio: $("kb").value.trim(), address: "", note: "", createdAt: Date.now() });
+        id = r.id;
+      }
+      await addDoc(credCol(), { clienteId: id, clienteName: name, monto: +$("km").value, cuota: +$("kq").value, cuotas: +$("kt").value, freq: $("kf").value, inicio: $("ki").value, pagos: [], createdAt: Date.now() });
+      ["km", "kq", "kt", "kn", "kp", "kb"].forEach((i) => { $(i).value = ""; });
+      $("kerr").textContent = "";
+      note("Crédito abierto para " + name + ".");
+    } catch (e) { note("No se pudo abrir el crédito. Inténtalo de nuevo."); }
   }
 });
+
+app.addEventListener("change", (ev) => { if (ev.target.id === "kc") paintCredSelect(); });
 
 app.addEventListener("input", (ev) => { if (ev.target.id === "cq") { q = ev.target.value; paintClients(); } });
