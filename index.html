@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Mi Agenda</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@500;700&family=Source+Sans+3:wght@400;600&display=swap">
+<style>
+:root{--bg:#EEF3F1;--surface:#fff;--ink:#14232B;--muted:#5A6C74;--line:#D3DEDA;--brand:#0F6B6B;--brand-ink:#fff;--mark:#E8A317;--danger:#B3362E;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root{--bg:#0F1A1F;--surface:#17262D;--ink:#E6EEEC;--muted:#9BB0B3;--line:#2A3C44;--brand:#4FC3B8;--brand-ink:#08201E;--mark:#F0B73A;--danger:#F07F75}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:400 16px/1.5 "Source Sans 3",system-ui,sans-serif}
+h1,h2,h3{font-family:"Bricolage Grotesque",system-ui,sans-serif;margin:0;line-height:1.15}
+button,input,select,textarea{font:inherit;color:inherit}
+:focus-visible{outline:3px solid var(--mark);outline-offset:2px}
+.wrap{max-width:980px;margin:0 auto;padding:16px}
+.btn{border:0;border-radius:10px;padding:10px 16px;background:var(--brand);color:var(--brand-ink);font-weight:600;cursor:pointer}
+.btn.ghost{background:transparent;color:var(--ink);border:1px solid var(--line)}
+.btn.danger{background:var(--danger);color:#fff}
+.gbtn{display:flex;align-items:center;justify-content:center;gap:10px;width:100%;padding:12px;border-radius:10px;border:1px solid var(--line);background:#fff;color:#1f1f1f;font-weight:600;cursor:pointer}
+label{display:block;font-weight:600;font-size:.9rem;margin:12px 0 4px}
+input,select,textarea{width:100%;padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+input:disabled{opacity:.7}
+textarea{min-height:80px;resize:vertical}
+.err{color:var(--danger);min-height:1.4em;margin:8px 0 0;font-size:.9rem}
+.auth{display:grid;gap:16px;min-height:80vh;align-content:center}
+@media(min-width:760px){.auth{grid-template-columns:1fr 1fr;align-items:stretch}}
+.hero{background:var(--brand);color:var(--brand-ink);border-radius:20px;padding:28px;display:flex;flex-direction:column;justify-content:space-between;gap:24px;overflow:hidden}
+.hero h1{font-size:2.4rem}
+.hero p{margin:8px 0 0;opacity:.9}
+.mini{background:var(--surface);color:var(--ink);border-radius:14px;padding:14px;transform:rotate(-3deg);box-shadow:0 10px 24px rgba(0,0,0,.18);max-width:260px}
+.mini b{font-family:"Bricolage Grotesque",sans-serif}
+.mini div{display:flex;gap:8px;align-items:center;margin-top:8px;font-size:.9rem}
+.mini i{width:10px;height:10px;border-radius:50%;background:var(--mark);flex:none}
+.card{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:20px}
+.tabs{display:flex;gap:6px;margin-bottom:16px;max-width:360px}
+.tabs button{flex:1;padding:10px;border:1px solid var(--line);background:transparent;border-radius:10px;cursor:pointer;font-weight:600}
+.tabs button[aria-selected="true"]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.top{display:flex;align-items:center;gap:12px;margin-bottom:16px}
+.av{width:44px;height:44px;border-radius:50%;background:var(--mark);color:#14232B;display:grid;place-items:center;font:700 1.1rem "Bricolage Grotesque",sans-serif;flex:none;overflow:hidden}
+.av img{width:100%;height:100%;object-fit:cover}
+.top .sp{flex:1;min-width:0}
+.top h2{font-size:1.2rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.top small{color:var(--muted)}
+.main{display:grid;gap:16px}
+@media(min-width:800px){.main{grid-template-columns:1.3fr 1fr;align-items:start}}
+.mh{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}
+.mh h3{text-transform:capitalize;font-size:1.25rem}
+.nav{display:flex;gap:6px}
+.nav button{width:38px;height:38px;border-radius:10px;border:1px solid var(--line);background:transparent;cursor:pointer;font-size:1.1rem}
+.grid{display:grid;grid-template-columns:repeat(7,1fr);gap:4px}
+.wd{text-align:center;font-size:.8rem;color:var(--muted);padding:4px 0}
+.day{aspect-ratio:1;border:1px solid transparent;border-radius:10px;background:transparent;cursor:pointer;position:relative;font-weight:600}
+.day:hover{background:var(--bg)}
+.day.today{border-color:var(--mark)}
+.day.sel{background:var(--brand);color:var(--brand-ink)}
+.day.has::after{content:"";position:absolute;bottom:6px;left:50%;width:6px;height:6px;margin-left:-3px;border-radius:50%;background:var(--mark)}
+.ev{display:flex;gap:10px;align-items:flex-start;padding:10px 0;border-top:1px solid var(--line)}
+.ev .t{font-weight:600;min-width:52px}
+.ev .b{flex:1;min-width:0;overflow-wrap:anywhere}
+.ev.done .b{text-decoration:line-through;color:var(--muted)}
+.ev small{color:var(--muted);display:block}
+.ic{border:1px solid var(--line);background:transparent;border-radius:8px;padding:4px 9px;cursor:pointer;font-size:.85rem}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+.alerts{position:sticky;top:env(safe-area-inset-top,0px);z-index:5}
+.alert{background:var(--mark);color:#14232B;border-radius:12px;padding:10px 14px;margin-bottom:8px;display:flex;gap:10px;align-items:center;font-weight:600}
+.alert span{flex:1}
+.alert button{border:0;background:#14232B;color:#fff;border-radius:8px;padding:4px 10px;cursor:pointer}
+.muted{color:var(--muted)}
+.acts{display:flex;gap:8px;flex-wrap:wrap;margin-top:16px}
+</style>
+</head>
+<body>
+<div class="wrap"><div class="alerts" id="alerts" role="status" aria-live="polite"></div><main id="app"><p class="muted">Cargando…</p></main></div>
+<script type="module" src="index.js"></script>
+</body>
+</html>
