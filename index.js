@@ -1,7 +1,7 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.14.1/firebase-app.js";
 import { getAuth, GoogleAuthProvider, signInWithPopup, signInWithRedirect, reauthenticateWithPopup, onAuthStateChanged, signOut, deleteUser }
   from "https://www.gstatic.com/firebasejs/10.14.1/firebase-auth.js";
-import { getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc, collection, addDoc, onSnapshot, getDocs, writeBatch, arrayUnion, arrayRemove }
+import { getFirestore, doc, getDoc, setDoc, updateDoc, deleteDoc, collection, addDoc, onSnapshot, getDocs, writeBatch, arrayUnion, arrayRemove, deleteField }
   from "https://www.gstatic.com/firebasejs/10.14.1/firebase-firestore.js";
 
 const firebaseConfig = {
@@ -19,7 +19,12 @@ const alertsEl = document.getElementById("alerts");
 const modalEl = document.getElementById("modal");
 
 let user = null, profile = null, events = [], clients = [], credits = [], unsubs = [], tab = "clientes", confirmDel = false, err = "", q = "";
-let editId = null, fotos = [], fotosUnsub = null, errShown = false;
+let editId = null, fotos = [], fotosUnsub = null, errShown = false, filtro = "todos";
+
+// Reglas para clasificar a los clientes (puedes ajustar estos números):
+const DIAS_MORA = 15;   // si su cuota impaga más vieja tiene más de estos días, pasa a "atrasado y perdido"
+const GRACIA = 1;       // días de tolerancia: cobrar 1 día tarde todavía cuenta como a tiempo
+const PCT_TARDE = 0.2;  // si 20% o más de sus cuotas cobradas fueron tardías (mínimo 2), "se atrasa pero paga"
 const now = new Date();
 let view = { y: now.getFullYear(), m: now.getMonth() }, sel = ds(now);
 
@@ -117,7 +122,7 @@ function paintDay() {
       (e.remind !== null && e.remind !== undefined ? "<small>Recordatorio: " + remindText(e.remind) + "</small>" : "") + "</div>" +
       '<button class="ic" data-done="' + e.id + '">' + (e.done ? "Reabrir" : "Listo") + '</button><button class="ic" data-rm="' + e.id + '" aria-label="Eliminar evento">✕</button></div>';
   });
-  list.innerHTML = dueHtml() + h;
+  list.innerHTML = dueHtml() + lateHtml() + h;
 }
 
 const STEP = { diario: 1, semanal: 7, quincenal: 15 };
@@ -136,6 +141,79 @@ function isDue(c, k) {
   return !!st && d % st === 0 && d / st < c.cuotas;
 }
 function dueOn(k) { return credits.filter((c) => isDue(c, k) && ((c.pagos || []).length < c.cuotas || (c.pagos || []).includes(k))); }
+
+const fmtKey = (k) => k.split("-").reverse().join("/");
+const plural = (n, a, b) => n + " " + (n === 1 ? a : b);
+
+// Fechas en que le toca pagar una cuota a este crédito (mismas reglas que isDue).
+function schedule(c) {
+  const out = [], step = STEP[c.freq], total = +c.cuotas || 0, p = String(c.inicio || "").split("-");
+  if (!step || p.length !== 3) return out;
+  const d = new Date(+p[0], +p[1] - 1, +p[2]);
+  while (out.length < total) {
+    if (c.freq !== "diario" || d.getDay() !== 0) out.push(ds(d));
+    d.setDate(d.getDate() + step);
+  }
+  return out;
+}
+
+// Cuántas cuotas están vencidas sin pagar y cuántas se cobraron tarde.
+function credStats(c, today) {
+  const pagos = c.pagos || [], en = c.pagosEn || {}, vencidas = [];
+  let tardias = 0, cobradas = 0;
+  schedule(c).forEach((k) => {
+    if (pagos.includes(k)) {
+      cobradas++;
+      const r = en["d" + k.replace(/-/g, "")];
+      if (r && r.t && dayNum(ds(new Date(r.t))) - dayNum(k) > GRACIA) tardias++;
+    } else if (k < today) vencidas.push(k);
+  });
+  return { vencidas, tardias, cobradas };
+}
+
+// Lista a la que pertenece un cliente: bueno, tardon, perdido, negra o sin (aún no tiene créditos).
+function categoria(cl, today) {
+  if (cl.listaNegra) return { cat: "negra", vencidas: 0, desde: "", tardias: 0, cobradas: 0 };
+  const mine = credits.filter((c) => c.clienteId === cl.id);
+  const r = { cat: "sin", vencidas: 0, desde: "", tardias: 0, cobradas: 0 };
+  if (!mine.length) return r;
+  mine.forEach((c) => {
+    const s = credStats(c, today);
+    r.vencidas += s.vencidas.length; r.tardias += s.tardias; r.cobradas += s.cobradas;
+    if (s.vencidas.length && (!r.desde || s.vencidas[0] < r.desde)) r.desde = s.vencidas[0];
+  });
+  if (r.desde && dayNum(today) - dayNum(r.desde) > DIAS_MORA) r.cat = "perdido";
+  else if (r.vencidas > 0 || (r.tardias >= 2 && r.tardias / r.cobradas >= PCT_TARDE)) r.cat = "tardon";
+  else r.cat = "bueno";
+  return r;
+}
+
+const CATS = { bueno: "Cliente bueno", tardon: "Se atrasa pero paga", perdido: "Atrasado y perdido", negra: "Lista negra" };
+const CHIPS = [["todos", "Todos"], ["bueno", "Buenos"], ["tardon", "Se atrasan pero pagan"], ["perdido", "Atrasados y perdidos"], ["negra", "Lista negra"]];
+
+// Marca una cuota como cobrada (o la reabre) guardando cuándo y quién la cobró.
+function markPaid(c, k, paid) {
+  const key = "pagosEn.d" + k.replace(/-/g, "");
+  const patch = paid ? { pagos: arrayUnion(k), [key]: { t: Date.now(), por: myName() } } : { pagos: arrayRemove(k), [key]: deleteField() };
+  return updateDoc(credDoc(c.id), patch).catch(() => note("No se pudo registrar el cobro. Inténtalo de nuevo."));
+}
+
+function cobrarAtrasada(id) {
+  const c = credits.find((x) => x.id === id); if (!c) return;
+  const v = credStats(c, ds(new Date())).vencidas;
+  if (v.length) markPaid(c, v[0], true);
+}
+
+function lateHtml() {
+  if (sel !== ds(new Date())) return "";
+  const rows = credits.map((c) => ({ c, v: credStats(c, sel).vencidas })).filter((x) => x.v.length);
+  if (!rows.length) return "";
+  let h = '<h3 style="font-size:1.05rem;margin:12px 0 0">Atrasados (' + rows.length + ")</h3>";
+  rows.forEach(({ c, v }) => {
+    h += '<div class="ev"><div class="b"><b>' + esc(c.clienteName) + "</b><small>Debe " + plural(v.length, "cuota", "cuotas") + " desde " + fmtKey(v[0]) + '</small></div><button class="ic" data-late="' + c.id + '">Cobrar atrasada</button></div>';
+  });
+  return h;
+}
 function dueHtml() {
   const due = dueOn(sel);
   if (!due.length) return "";
@@ -170,13 +248,13 @@ function paintCredits() {
 function paintCredSelect() {
   const sl = $("kc"); if (!sl) return;
   const cur = sl.value;
-  sl.innerHTML = '<option value="">Cliente nuevo</option>' + clients.slice().sort((a, b) => a.name.localeCompare(b.name, "es")).map((c) => '<option value="' + c.id + '">' + esc(c.name) + "</option>").join("");
+  sl.innerHTML = '<option value="">Cliente nuevo</option>' + clients.slice().sort((a, b) => a.name.localeCompare(b.name, "es")).map((c) => '<option value="' + c.id + '">' + esc(c.name) + (c.listaNegra ? " (lista negra)" : "") + "</option>").join("");
   if (cur && clients.some((c) => c.id === cur)) sl.value = cur;
   $("newCli").style.display = sl.value ? "none" : "";
 }
 
 function clientsView() {
-  return '<div class="main"><div style="display:grid;gap:16px;align-content:start"><div class="card"><h3>Clientes</h3><label for="cq">Buscar</label><input id="cq" placeholder="Nombre o teléfono" value="' + esc(q) + '"><div id="cliList" style="margin-top:8px"></div></div><div class="card"><h3>Créditos</h3><div id="credList"></div></div></div>' +
+  return '<div class="main"><div style="display:grid;gap:16px;align-content:start"><div class="card"><h3>Clientes</h3><label for="cq">Buscar</label><input id="cq" placeholder="Nombre o teléfono" value="' + esc(q) + '"><div class="chips" id="chips"></div><div id="cliList" style="margin-top:8px"></div></div><div class="card"><h3>Créditos</h3><div id="credList"></div></div></div>' +
     '<div style="display:grid;gap:16px"><div class="card"><h3>Nuevo cliente</h3><form id="cliForm"><label for="cn">Nombre completo</label><input id="cn" required maxlength="60">' +
     '<div class="row"><div><label for="cp">Teléfono</label><input id="cp" type="tel" maxlength="20"></div><div><label for="cb">Barrio</label><input id="cb" maxlength="40"></div></div>' +
     '<label for="ca">Dirección</label><input id="ca" maxlength="100"><label for="cno">Nota (opcional)</label><input id="cno" maxlength="140">' +
@@ -187,20 +265,36 @@ function cavHtml(c, big) {
   return '<div class="cav' + (big ? " big" : "") + '"' + (big ? ' id="mav"' : ' aria-hidden="true"') + ">" + (c.foto ? '<img src="' + esc(c.foto) + '" alt="">' : esc(ini(c.name))) + "</div>";
 }
 
-function paintClients() {
+function tagHtml(c, info) {
+  if (info.cat === "sin") return "";
+  let extra = "";
+  if (info.cat === "negra") extra = c.motivoNegra ? "Motivo: " + c.motivoNegra : "";
+  else if (info.vencidas) extra = "Debe " + plural(info.vencidas, "cuota", "cuotas") + " desde " + fmtKey(info.desde);
+  else if (info.cat === "tardon") extra = "Pagó tarde " + info.tardias + " de " + plural(info.cobradas, "cuota", "cuotas");
+  return '<div><span class="tag t-' + info.cat + '"><i></i>' + CATS[info.cat] + "</span></div>" + (extra ? "<small>" + esc(extra) + "</small>" : "");
+}
+
+function paintClientList() {
   const list = $("cliList"); if (!list) return;
-  const s = q.trim().toLowerCase();
-  const rows = clients.filter((c) => !s || (c.name + " " + (c.phone || "")).toLowerCase().includes(s)).sort((a, b) => a.name.localeCompare(b.name, "es"));
-  let h = rows.length ? "" : '<p class="muted">' + (clients.length ? "Ningún cliente coincide con tu búsqueda." : "Aún no tienes clientes. Agrega el primero.") + "</p>";
+  const s = q.trim().toLowerCase(), today = ds(new Date()), info = new Map();
+  clients.forEach((c) => info.set(c.id, categoria(c, today)));
+  const count = (k) => k === "todos" ? clients.length : clients.filter((c) => info.get(c.id).cat === k).length;
+  $("chips").innerHTML = CHIPS.map(([k, t]) => '<button type="button" class="chip" data-f="' + k + '" aria-pressed="' + (filtro === k) + '">' + t + " (" + count(k) + ")</button>").join("");
+  const rows = clients.filter((c) => (filtro === "todos" || info.get(c.id).cat === filtro) && (!s || (c.name + " " + (c.phone || "")).toLowerCase().includes(s))).sort((a, b) => a.name.localeCompare(b.name, "es"));
+  let h = rows.length ? "" : '<p class="muted">' + (!clients.length ? "Aún no tienes clientes. Agrega el primero." : filtro !== "todos" && !s ? "Nadie en esta lista por ahora." : "Ningún cliente coincide con tu búsqueda.") + "</p>";
   rows.forEach((c) => {
     const place = [c.address, c.barrio].filter(Boolean).join(", "), meta = who(c);
-    h += '<div class="ev">' + cavHtml(c, false) + '<div class="b"><b>' + esc(c.name) + "</b>" + (place ? "<small>" + esc(place) + "</small>" : "") +
+    h += '<div class="ev">' + cavHtml(c, false) + '<div class="b"><b>' + esc(c.name) + "</b>" + tagHtml(c, info.get(c.id)) + (place ? "<small>" + esc(place) + "</small>" : "") +
       (c.phone ? '<small><a href="tel:' + esc(c.phone) + '">' + esc(c.phone) + "</a></small>" : "") + (c.note ? "<small>" + esc(c.note) + "</small>" : "") +
       (meta ? "<small>" + esc(meta) + "</small>" : "") + "</div>" +
       '<button class="ic" data-cedit="' + c.id + '">Editar</button>' +
       (c.creadoPor === user.uid ? '<button class="ic" data-crm="' + c.id + '" aria-label="Eliminar cliente">✕</button>' : "") + "</div>";
   });
   list.innerHTML = h;
+}
+
+function paintClients() {
+  paintClientList();
   paintCredSelect(); paintCredits();
 }
 
@@ -240,11 +334,24 @@ function paintFotos() {
 
 function paintXcred() {
   const el = $("xcred"); if (!el || !editId) return;
-  const mine = credits.filter((c) => c.clienteId === editId);
+  const mine = credits.filter((c) => c.clienteId === editId), today = ds(new Date());
   el.innerHTML = mine.length ? mine.map((c) => {
-    const n = (c.pagos || []).length;
-    return '<div class="ev"><div class="b"><b>Préstamo ' + money(c.monto) + "</b><small>" + (n >= c.cuotas ? "Pagó las " + c.cuotas + " cuotas" : n + " de " + c.cuotas + " cuotas cobradas") + ", " + money(c.cuota) + " " + esc(c.freq) + "</small></div></div>";
+    const n = (c.pagos || []).length, v = credStats(c, today).vencidas;
+    return '<div class="ev"><div class="b"><b>Préstamo ' + money(c.monto) + "</b><small>" + (n >= c.cuotas ? "Pagó las " + c.cuotas + " cuotas" : n + " de " + c.cuotas + " cuotas cobradas") + ", " + money(c.cuota) + " " + esc(c.freq) + "</small>" +
+      (v.length ? '<small style="color:var(--danger)">Debe ' + plural(v.length, "cuota", "cuotas") + " desde " + fmtKey(v[0]) + "</small>" : "") + "</div>" +
+      (v.length ? '<button type="button" class="ic" data-late="' + c.id + '">Cobrar atrasada</button>' : "") +
+      (c.creadoPor === user.uid ? '<button type="button" class="ic" data-krm="' + c.id + '" aria-label="Eliminar crédito">✕</button>' : "") + "</div>";
   }).join("") : '<p class="muted" style="margin:0">Todavía no tiene créditos.</p>';
+}
+
+function paintXneg() {
+  const el = $("xneg"), c = clients.find((x) => x.id === editId); if (!el || !c) return;
+  const st = c.listaNegra ? "1" : "0";
+  if (el.dataset.s === st) return; // no repintar si no cambió, para no borrar lo que se está escribiendo
+  el.dataset.s = st;
+  el.innerHTML = c.listaNegra
+    ? '<p style="margin:0 0 8px"><span class="tag t-negra"><i></i>Lista negra</span>' + (c.motivoNegra ? " " + esc(c.motivoNegra) : "") + '</p><p class="muted" style="margin:0 0 8px;font-size:.85rem">No se le pueden abrir créditos nuevos.' + (c.negraPorName ? " La mandó " + esc(c.negraPorName) + "." : "") + '</p><button type="button" class="btn ghost" data-m="unblack">Quitar de la lista negra</button>'
+    : '<p class="muted" style="margin:0 0 4px">Si ya no le vas a dar más crédito, mándalo a la lista negra.</p><label for="xm">Motivo (opcional)</label><input id="xm" maxlength="140" placeholder="Ej. No pagó el último crédito"><p style="margin:10px 0 0"><button type="button" class="btn danger" data-m="black">Mandar a lista negra</button></p>';
 }
 
 function openClient(id) {
@@ -259,12 +366,13 @@ function openClient(id) {
     '<label for="xa">Dirección</label><input id="xa" maxlength="100" value="' + esc(c.address) + '"><label for="xno">Nota (opcional)</label><input id="xno" maxlength="140" value="' + esc(c.note) + '">' +
     '<p class="err" id="xerr" role="alert"></p><div class="acts" style="margin-top:8px"><button class="btn">Guardar cambios</button><button type="button" class="btn ghost" data-m="close">Cerrar</button></div>' +
     '<p class="muted" style="margin:8px 0 0;font-size:.85rem">' + esc(who(c)) + "</p></form>" +
+    '<h3 style="margin-top:22px;font-size:1.05rem">Lista negra</h3><div id="xneg"></div>' +
     '<h3 style="margin-top:22px;font-size:1.05rem">Fotos</h3><p class="muted" style="margin:4px 0 10px">Casa, negocio, documento… (máximo 10)</p><div class="gal" id="gal"></div>' +
     '<label class="btn ghost fl" for="xg" style="margin-top:12px">Agregar fotos</label><input id="xg" type="file" accept="image/*" multiple hidden>' +
     '<p class="muted" id="gmsg" role="status" style="margin:8px 0 0"></p><p class="err" id="gerr" role="alert"></p>' +
     '<h3 style="margin-top:22px;font-size:1.05rem">Créditos</h3><div id="xcred"></div></div>';
   modalEl.hidden = false; document.body.classList.add("lock");
-  paintFotos(); paintXcred();
+  paintFotos(); paintXcred(); paintXneg();
   fotosUnsub = onSnapshot(fotosCol(id), (s) => {
     fotos = s.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
     paintFotos();
@@ -303,7 +411,21 @@ modalEl.addEventListener("click", (ev) => {
   if (ev.target === modalEl) { closeClient(); return; }
   const b = ev.target.closest("button"); if (!b) return;
   const d = b.dataset;
+  const gerr = (m) => { const e = $("gerr"); if (e) e.textContent = m; };
   if (d.m === "close") closeClient();
+  else if (d.m === "black") {
+    const c = clients.find((x) => x.id === editId); if (!c) return;
+    if (!confirm("¿Mandar a " + c.name + " a la lista negra? No se le podrán abrir más créditos.")) return;
+    updateDoc(cliDoc(c.id), { listaNegra: true, motivoNegra: $("xm").value.trim(), negraEn: Date.now(), negraPorName: myName(), ...stamp() }).catch(() => gerr("No se pudo guardar. Inténtalo de nuevo."));
+  }
+  else if (d.m === "unblack") {
+    const c = clients.find((x) => x.id === editId); if (!c) return;
+    updateDoc(cliDoc(c.id), { listaNegra: false, motivoNegra: "", ...stamp() }).catch(() => gerr("No se pudo guardar. Inténtalo de nuevo."));
+  }
+  else if (d.late) cobrarAtrasada(d.late);
+  else if (d.krm) {
+    if (confirm("¿Eliminar este crédito y su historial de cobros?")) deleteDoc(credDoc(d.krm)).catch(() => gerr("No se pudo eliminar el crédito."));
+  }
   else if (d.ph) { const p = fotos.find((x) => x.id === d.ph); if (p) showLb(p.data); }
   else if (d.phrm) {
     if (confirm("¿Eliminar esta foto?")) deleteDoc(doc(db, "clientes", editId, "fotos", d.phrm)).catch(() => { const e = $("gerr"); if (e) e.textContent = "No se pudo eliminar la foto."; });
@@ -351,9 +473,9 @@ function listen() {
     onSnapshot(cliCol(), (snap) => {
       clients = snap.docs.map((d) => ({ id: d.id, ...d.data() }));
       paintClients();
-      if (editId) { if (clients.some((c) => c.id === editId)) paintMav(); else closeClient(); }
+      if (editId) { if (clients.some((c) => c.id === editId)) { paintMav(); paintXneg(); } else closeClient(); }
     }, snapErr),
-    onSnapshot(credCol(), (snap) => { credits = snap.docs.map((d) => ({ id: d.id, ...d.data() })); paintCal(); paintDay(); paintCredits(); paintXcred(); }, snapErr)
+    onSnapshot(credCol(), (snap) => { credits = snap.docs.map((d) => ({ id: d.id, ...d.data() })); paintCal(); paintDay(); paintCredits(); paintClientList(); paintXcred(); }, snapErr)
   ];
 }
 
@@ -484,12 +606,11 @@ app.addEventListener("click", async (ev) => {
   else if (d.rm) deleteDoc(doc(db, "users", user.uid, "events", d.rm));
   else if (d.cedit) openClient(d.cedit);
   else if (d.crm) deleteClient(d.crm);
+  else if (d.f) { filtro = d.f; paintClientList(); }
+  else if (d.late) cobrarAtrasada(d.late);
   else if (d.pay) {
     const c = credits.find((x) => x.id === d.pay);
-    if (c) {
-      const paid = (c.pagos || []).includes(sel);
-      updateDoc(credDoc(c.id), { pagos: paid ? arrayRemove(sel) : arrayUnion(sel) }).catch(() => note("No se pudo registrar el cobro. Inténtalo de nuevo."));
-    }
+    if (c) markPaid(c, sel, !(c.pagos || []).includes(sel));
   }
 });
 
@@ -522,8 +643,11 @@ async function handleForm(f) {
     const sv = $("kc").value;
     try {
       let id = sv, name = "";
-      if (sv) name = (clients.find((c) => c.id === sv) || {}).name || "";
-      else {
+      if (sv) {
+        const cl = clients.find((c) => c.id === sv) || {};
+        if (cl.listaNegra) { $("kerr").textContent = "Este cliente está en la lista negra. Quítalo de ahí (botón Editar) para abrirle un crédito."; return; }
+        name = cl.name || "";
+      } else {
         name = $("kn").value.trim();
         if (!name) { $("kerr").textContent = "Escribe el nombre del cliente nuevo."; return; }
         const r = await addDoc(cliCol(), { name, phone: $("kp").value.trim(), barrio: $("kb").value.trim(), address: "", note: "", createdAt: Date.now(), creadoPor: user.uid, creadoPorName: myName() });

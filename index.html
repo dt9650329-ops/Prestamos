@@ -69,6 +69,15 @@ textarea{min-height:80px;resize:vertical}
 .muted{color:var(--muted)}
 .acts{display:flex;gap:8px;flex-wrap:wrap;margin-top:16px}
 a{color:var(--brand)}
+.chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:12px}
+.chip{border:1px solid var(--line);background:transparent;border-radius:999px;padding:6px 12px;font-size:.85rem;font-weight:600;cursor:pointer}
+.chip[aria-pressed="true"]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
+.tag{display:inline-flex;align-items:center;gap:6px;font-size:.78rem;font-weight:600;border:1px solid var(--line);border-radius:999px;padding:1px 9px;margin:2px 0}
+.tag i{width:8px;height:8px;border-radius:50%;flex:none;background:var(--muted)}
+.t-bueno i{background:var(--brand)}
+.t-tardon i{background:var(--mark)}
+.t-perdido i{background:var(--danger)}
+.t-negra i{background:var(--ink)}
 .modal .mh h3{text-transform:none}
 .cav{width:42px;height:42px;border-radius:50%;background:var(--mark);color:#14232B;display:grid;place-items:center;font:700 .95rem "Bricolage Grotesque",sans-serif;flex:none;overflow:hidden}
 .cav img{width:100%;height:100%;object-fit:cover;display:block}
