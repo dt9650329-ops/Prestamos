@@ -22,7 +22,7 @@ const now = new Date();
 let view = { y: now.getFullYear(), m: now.getMonth() }, sel = ds(now);
 
 const $ = (id) => document.getElementById(id);
-const pad = (n) => String(n).padStart(2, "0");
+function pad(n) { return String(n).padStart(2, "0"); }
 function ds(d) { return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()); }
 function esc(s) { return String(s == null ? "" : s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c])); }
 const evCol = () => collection(db, "users", user.uid, "events");
