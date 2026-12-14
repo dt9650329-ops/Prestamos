@@ -132,6 +132,11 @@ function paintDay() {
 
 const STEP = { diario: 1, semanal: 7, quincenal: 15 };
 const money = (n) => "$" + Number(n || 0).toLocaleString("es-CO");
+// WhatsApp: número del negocio y enlaces con el mensaje ya escrito (quien lo toca solo pulsa "enviar").
+const WA_NEGOCIO = "573126687091", WA_NEGOCIO_TXT = "312 668 7091";
+const waNum = (p) => { let d = String(p || "").replace(/\D/g, ""); if (d.length === 10 && d[0] === "3") d = "57" + d; return d.length >= 11 ? d : ""; };
+const waUrl = (p, txt) => { const n = waNum(p); return n ? "https://wa.me/" + n + "?text=" + encodeURIComponent(txt) : ""; };
+const phoneOf = (c) => { const cl = clients.find((x) => x.id === c.clienteId); return cl ? cl.phone : ""; };
 function dayNum(k) { const p = k.split("-"); return Math.round(new Date(+p[0], +p[1] - 1, +p[2]).getTime() / 86400000); }
 function isDue(c, k) {
   const n = dayNum(k), s = dayNum(c.inicio);
@@ -232,6 +237,15 @@ function reciboData(c, st) {
 
 const RECIBO_ICONO = '<svg width="44" height="44" viewBox="0 0 44 44" aria-hidden="true"><rect x="4" y="28" width="7" height="12" fill="#222"/><rect x="14" y="22" width="7" height="18" fill="#222"/><rect x="24" y="26" width="7" height="14" fill="#222"/><rect x="34" y="16" width="7" height="24" fill="#222"/><polyline points="4,22 16,13 25,17 40,5" fill="none" stroke="#2f6fb5" stroke-width="3"/><text x="3" y="13" font-size="15" font-weight="700" fill="#222" font-family="Arial,sans-serif">$</text></svg>';
 
+function waRecibo(c, d) {
+  const g = (k) => (d.items.find((x) => x[0] === k) || ["", ""])[1];
+  const txt = "Hola " + d.nombre + ", este es tu " + d.titulo + " (" + g("Fecha") + "):\n" +
+    "Valor Venta: " + g("Valor Venta") + "\nValor Pagado: " + g("Valor Pagado") + "\nCuotas Pagadas: " + g("Cuotas Pagadas") + "\nCuotas Restantes: " + g("Cuotas Restantes") +
+    "\nCuotas Atrasadas: " + g("Cuotas Atrasadas") + "\nNuevo Saldo: " + g("Nuevo Saldo") + "\nEstado: " + d.estado.t + "\nCualquier duda, escríbenos al " + WA_NEGOCIO_TXT + ".";
+  const u = waUrl(phoneOf(c), txt);
+  return u ? '<a class="btn" href="' + esc(u) + '" target="_blank" rel="noopener" style="text-decoration:none;display:inline-block">Enviar por WhatsApp</a>' : "";
+}
+
 function paintRecibo() {
   if (!reciboSt) return;
   const c = credits.find((x) => x.id === reciboSt.id);
@@ -243,7 +257,7 @@ function paintRecibo() {
   reciboEl.innerHTML = '<div class="sheet rsheet" role="dialog" aria-modal="true" aria-label="' + esc(d.titulo) + '">' +
     '<div class="rc"><div class="rh">' + RECIBO_ICONO + "<span>" + esc(d.titulo) + "</span></div>" + rows +
     '<div class="rs ' + (d.estado.ok ? "ok" : "mal") + '">' + esc(d.estado.t) + "</div></div>" +
-    '<div class="acts"><button class="btn" data-r="share">Compartir imagen</button><button class="btn ghost" data-r="close">Cerrar</button></div>' +
+    '<div class="acts">' + waRecibo(c, d) + '<button class="btn" data-r="share">Compartir imagen</button><button class="btn ghost" data-r="close">Cerrar</button></div>' +
     '<p class="err" id="rerr" role="alert"></p></div>';
 }
 
@@ -386,7 +400,7 @@ function paintClientList() {
   rows.forEach((c) => {
     const place = [c.address, c.barrio].filter(Boolean).join(", "), meta = who(c);
     h += '<div class="ev">' + cavHtml(c, false) + '<div class="b"><b>' + esc(c.name) + "</b>" + tagHtml(c, info.get(c.id)) + (place ? "<small>" + esc(place) + "</small>" : "") +
-      (c.phone ? '<small><a href="tel:' + esc(c.phone) + '">' + esc(c.phone) + "</a></small>" : "") + (c.note ? "<small>" + esc(c.note) + "</small>" : "") +
+      (c.phone ? '<small>' + (waUrl(c.phone, "Hola " + c.name + ", te escribimos de Servi Crédito. ¿Cómo estás? Cualquier duda, escríbenos al " + WA_NEGOCIO_TXT + ".") ? '<a href="' + esc(waUrl(c.phone, "Hola " + c.name + ", te escribimos de Servi Crédito. ¿Cómo estás? Cualquier duda, escríbenos al " + WA_NEGOCIO_TXT + ".")) + '" target="_blank" rel="noopener">' + esc(c.phone) + '</a>' : esc(c.phone)) + ' · <a href="tel:' + esc(c.phone) + '">Llamar</a></small>' : "") + (c.note ? "<small>" + esc(c.note) + "</small>" : "") +
       (meta ? "<small>" + esc(meta) + "</small>" : "") + "</div>" +
       '<button class="ic" data-cedit="' + c.id + '">Editar</button>' +
       (c.creadoPor === user.uid ? '<button class="ic" data-crm="' + c.id + '" aria-label="Eliminar cliente">✕</button>' : "") + "</div>";
@@ -720,9 +734,9 @@ async function googleLogin() {
 }
 
 /* ---------- recordatorios ---------- */
-function note(msg) {
+function note(msg, href, label) {
   const d = document.createElement("div"); d.className = "alert";
-  d.innerHTML = "<span>" + esc(msg) + "</span><button>Cerrar</button>";
+  d.innerHTML = "<span>" + esc(msg) + "</span>" + (href ? '<a href="' + esc(href) + '" target="_blank" rel="noopener" style="background:#14232B;color:#fff;border-radius:8px;padding:4px 10px;text-decoration:none">' + esc(label || "WhatsApp") + "</a>" : "") + "<button>Cerrar</button>";
   d.querySelector("button").onclick = () => d.remove();
   alertsEl.appendChild(d);
 }
@@ -832,21 +846,23 @@ async function handleForm(f) {
   } else if (f === "credForm") {
     const sv = $("kc").value;
     try {
-      let id = sv, name = "";
+      let id = sv, name = "", tel = "";
       if (sv) {
         const cl = clients.find((c) => c.id === sv) || {};
         if (cl.listaNegra) { $("kerr").textContent = "Este cliente está en la lista negra. Quítalo de ahí (botón Editar) para abrirle un crédito."; return; }
-        name = cl.name || "";
+        name = cl.name || ""; tel = cl.phone || "";
       } else {
         name = $("kn").value.trim();
         if (!name) { $("kerr").textContent = "Escribe el nombre del cliente nuevo."; return; }
         const r = await addDoc(cliCol(), { name, phone: $("kp").value.trim(), barrio: $("kb").value.trim(), address: "", note: "", createdAt: Date.now(), creadoPor: user.uid, creadoPorName: myName() });
-        id = r.id;
+        id = r.id; tel = $("kp").value.trim();
       }
+      const monto = +$("km").value, cuota = +$("kq").value, cuotas = +$("kt").value, freq = $("kf").value, inicio = $("ki").value;
       await addDoc(credCol(), { clienteId: id, clienteName: name, monto: +$("km").value, cuota: +$("kq").value, cuotas: +$("kt").value, freq: $("kf").value, inicio: $("ki").value, pagos: [], createdAt: Date.now(), creadoPor: user.uid, creadoPorName: myName() });
       ["km", "kq", "kt", "kn", "kp", "kb"].forEach((i) => { $(i).value = ""; });
       $("kerr").textContent = "";
-      note("Crédito abierto para " + name + ".");
+      const msg = "Hola " + name + ", se abrió tu crédito de " + money(monto) + ": " + cuotas + " cuotas de " + money(cuota) + " (pago " + freq + "), desde el " + inicio + ". Cualquier duda, escríbenos al " + WA_NEGOCIO_TXT + ".";
+      note("Crédito abierto para " + name + ".", waUrl(tel, msg), "Avisar por WhatsApp");
     } catch (e) { note("No se pudo abrir el crédito. Inténtalo de nuevo."); }
   } else if (f === "secForm") {
     try {
