@@ -17,9 +17,12 @@ const db = getFirestore(fb);
 const app = document.getElementById("app");
 const alertsEl = document.getElementById("alerts");
 const modalEl = document.getElementById("modal");
+const reciboEl = document.getElementById("recibo");
+let reciboSt = null; // recibo abierto: { id del crédito, extra: cuota recién cobrada, titulo }
 
 let user = null, profile = null, events = [], clients = [], credits = [], unsubs = [], tab = "clientes", confirmDel = false, err = "", q = "";
 let editId = null, fotos = [], fotosUnsub = null, errShown = false, filtro = "todos";
+let secciones = [], productos = [], secSel = "", catErr = "";
 
 // Reglas para clasificar a los clientes (puedes ajustar estos números):
 const DIAS_MORA = 15;   // si su cuota impaga más vieja tiene más de estos días, pasa a "atrasado y perdido"
@@ -78,7 +81,7 @@ function shell() {
   const u = profile;
   const photo = user.photoURL ? '<img src="' + esc(user.photoURL) + '" alt="" referrerpolicy="no-referrer">' : esc(ini(u.name));
   let h = '<div class="top"><div class="av" aria-hidden="true">' + photo + '</div><div class="sp"><h2>Hola, ' + esc(u.name.split(" ")[0]) + "</h2><small>" + esc(u.city || user.email) + "</small></div></div>" +
-    '<div class="tabs" role="tablist"><button role="tab" data-tab="clientes" aria-selected="' + (tab === "clientes") + '">Clientes</button><button role="tab" data-tab="agenda" aria-selected="' + (tab === "agenda") + '">Agenda</button><button role="tab" data-tab="perfil" aria-selected="' + (tab === "perfil") + '">Perfil</button></div>';
+    '<div class="tabs" role="tablist"><button role="tab" data-tab="clientes" aria-selected="' + (tab === "clientes") + '">Clientes</button><button role="tab" data-tab="agenda" aria-selected="' + (tab === "agenda") + '">Agenda</button><button role="tab" data-tab="catalogo" aria-selected="' + (tab === "catalogo") + '">Catálogo</button><button role="tab" data-tab="perfil" aria-selected="' + (tab === "perfil") + '">Perfil</button></div>';
   if (tab === "clientes") {
     h += clientsView();
   } else if (tab === "agenda") {
@@ -86,8 +89,10 @@ function shell() {
       '<form id="evForm" style="margin-top:12px;border-top:1px solid var(--line);padding-top:4px"><label for="et">Nuevo evento</label><input id="et" required maxlength="80" placeholder="Ej. Reunión con cliente">' +
       '<div class="row"><div><label for="eh">Hora</label><input id="eh" type="time" required value="09:00"></div><div><label for="er">Recordatorio</label><select id="er"><option value="">Sin recordatorio</option><option value="0">A la hora</option><option value="10">10 min antes</option><option value="30">30 min antes</option><option value="60">1 hora antes</option><option value="1440">1 día antes</option></select></div></div>' +
       '<label for="en">Nota (opcional)</label><input id="en" maxlength="140"><p style="margin:12px 0 0"><button class="btn">Guardar evento</button></p></form></div></div>';
-  } else h += profileForm(u, false);
+  } else if (tab === "catalogo") h += catalogView();
+  else h += profileForm(u, false);
   app.innerHTML = h;
+  if (tab === "catalogo") paintCatalog();
   if (tab === "agenda") { paintCal(); paintDay(); } else if (tab === "clientes") paintClients();
 }
 
@@ -195,13 +200,109 @@ const CHIPS = [["todos", "Todos"], ["bueno", "Buenos"], ["tardon", "Se atrasan p
 function markPaid(c, k, paid) {
   const key = "pagosEn.d" + k.replace(/-/g, "");
   const patch = paid ? { pagos: arrayUnion(k), [key]: { t: Date.now(), por: myName() } } : { pagos: arrayRemove(k), [key]: deleteField() };
-  return updateDoc(credDoc(c.id), patch).catch(() => note("No se pudo registrar el cobro. Inténtalo de nuevo."));
+  return updateDoc(credDoc(c.id), patch).catch(() => {
+    note("No se pudo registrar el cobro. Inténtalo de nuevo.");
+    if (paid && reciboSt && reciboSt.id === c.id && reciboSt.extra === k) closeRecibo();
+  });
 }
 
 function cobrarAtrasada(id) {
   const c = credits.find((x) => x.id === id); if (!c) return;
   const v = credStats(c, ds(new Date())).vencidas;
-  if (v.length) markPaid(c, v[0], true);
+  if (v.length) { markPaid(c, v[0], true); showRecibo(c.id, v[0]); }
+}
+
+/* ---------- recibo de pago / saldo ---------- */
+// Arma los datos del recibo. "Valor Venta" es lo que debe pagar en total (cuota × cuotas).
+function reciboData(c, st) {
+  const pagos = st.extra && !(c.pagos || []).includes(st.extra) ? (c.pagos || []).concat(st.extra) : (c.pagos || []);
+  const cuota = +c.cuota || 0, cuotas = +c.cuotas || 0, pagadas = pagos.length;
+  const total = cuota * cuotas, pagado = Math.min(total, cuota * pagadas), rest = Math.max(0, cuotas - pagadas);
+  const atr = credStats({ ...c, pagos }, ds(new Date())).vencidas.length;
+  const estado = rest === 0 ? { t: "Pagado completo", ok: true } : atr ? { t: "Atrasado: debe " + plural(atr, "cuota", "cuotas"), ok: false } : { t: "Al día", ok: true };
+  return {
+    titulo: st.titulo, nombre: c.clienteName || "", estado,
+    items: [
+      ["Fecha", ds(new Date())], ["", ""], ["Fecha Venta", c.createdAt ? ds(new Date(c.createdAt)) : c.inicio],
+      ["Valor Venta", money(total)], ["Valor Pagado", money(pagado)], ["Cuotas Pagadas", String(pagadas)],
+      ["Cuotas Restantes", String(rest)], ["Cuotas Atrasadas", String(atr)], ["Sanción", money(0)], ["Nuevo Saldo", money(total - pagado)]
+    ]
+  };
+}
+
+const RECIBO_ICONO = '<svg width="44" height="44" viewBox="0 0 44 44" aria-hidden="true"><rect x="4" y="28" width="7" height="12" fill="#222"/><rect x="14" y="22" width="7" height="18" fill="#222"/><rect x="24" y="26" width="7" height="14" fill="#222"/><rect x="34" y="16" width="7" height="24" fill="#222"/><polyline points="4,22 16,13 25,17 40,5" fill="none" stroke="#2f6fb5" stroke-width="3"/><text x="3" y="13" font-size="15" font-weight="700" fill="#222" font-family="Arial,sans-serif">$</text></svg>';
+
+function paintRecibo() {
+  if (!reciboSt) return;
+  const c = credits.find((x) => x.id === reciboSt.id);
+  if (!c) { closeRecibo(); return; }
+  const d = reciboData(c, reciboSt);
+  const rows = d.items.map(([a, b], i) => i === 1
+    ? '<div class="rw nm"><b>' + esc(d.nombre) + "</b></div>"
+    : '<div class="rw"><span>' + esc(a) + "</span><b>" + esc(b) + "</b></div>").join("");
+  reciboEl.innerHTML = '<div class="sheet rsheet" role="dialog" aria-modal="true" aria-label="' + esc(d.titulo) + '">' +
+    '<div class="rc"><div class="rh">' + RECIBO_ICONO + "<span>" + esc(d.titulo) + "</span></div>" + rows +
+    '<div class="rs ' + (d.estado.ok ? "ok" : "mal") + '">' + esc(d.estado.t) + "</div></div>" +
+    '<div class="acts"><button class="btn" data-r="share">Compartir imagen</button><button class="btn ghost" data-r="close">Cerrar</button></div>' +
+    '<p class="err" id="rerr" role="alert"></p></div>';
+}
+
+function showRecibo(id, extra) {
+  reciboSt = { id, extra: extra || null, titulo: extra ? "Recibo de Pago" : "Estado de Cuenta" };
+  reciboEl.hidden = false; document.body.classList.add("lock");
+  paintRecibo();
+}
+
+function closeRecibo() {
+  reciboSt = null; reciboEl.innerHTML = ""; reciboEl.hidden = true;
+  if (!editId) document.body.classList.remove("lock");
+}
+
+// Dibuja el recibo como imagen (igual que en pantalla) para mandarlo por WhatsApp.
+function reciboCanvas(d) {
+  const W = 640, P = 32, L = 46, S = 2, H = 140 + d.items.length * L + 110;
+  const cv = document.createElement("canvas"); cv.width = W * S; cv.height = H * S;
+  const x = cv.getContext("2d"); x.scale(S, S);
+  const F = '"Source Sans 3", Arial, sans-serif';
+  x.fillStyle = "#fff"; x.fillRect(0, 0, W, H);
+  x.fillStyle = "#222";
+  [[0, 14], [22, 24], [44, 18], [66, 34]].forEach(([dx, h]) => x.fillRect(P + dx, 76 - h, 14, h));
+  x.strokeStyle = "#2f6fb5"; x.lineWidth = 5; x.beginPath(); x.moveTo(P, 48); x.lineTo(P + 26, 34); x.lineTo(P + 52, 42); x.lineTo(P + 80, 20); x.stroke();
+  x.fillStyle = "#14232B"; x.textBaseline = "middle"; x.font = "600 34px " + F; x.fillText(d.titulo, P + 112, 46);
+  x.fillStyle = "#333"; x.fillRect(0, 92, W, 3);
+  let y = 135;
+  d.items.forEach(([a, b], i) => {
+    if (i === 1) {
+      let fs = 32; x.font = "700 " + fs + "px " + F;
+      while (x.measureText(d.nombre).width > W - 2 * P && fs > 16) { fs -= 2; x.font = "700 " + fs + "px " + F; }
+      x.fillStyle = "#14232B"; x.fillText(d.nombre, P, y);
+    } else {
+      x.font = "400 28px " + F; x.fillStyle = "#444"; x.fillText(a, P, y);
+      x.font = "600 28px " + F; x.fillStyle = "#14232B"; x.fillText(b, W / 2, y);
+    }
+    y += L;
+  });
+  y += 4;
+  x.fillStyle = d.estado.ok ? "#0F6B6B" : "#B3362E";
+  if (x.roundRect) { x.beginPath(); x.roundRect(P, y, W - 2 * P, 64, 14); x.fill(); } else x.fillRect(P, y, W - 2 * P, 64);
+  x.fillStyle = "#fff"; x.textAlign = "center"; x.font = "700 30px " + F; x.fillText(d.estado.t, W / 2, y + 33);
+  return cv;
+}
+
+async function compartirRecibo() {
+  const c = reciboSt && credits.find((x) => x.id === reciboSt.id); if (!c) return;
+  const d = reciboData(c, reciboSt), err = (m) => { const e = $("rerr"); if (e) e.textContent = m; };
+  err("");
+  try {
+    const blob = await new Promise((res) => reciboCanvas(d).toBlob(res, "image/png"));
+    if (!blob) throw new Error("png");
+    const nombre = "Recibo " + (d.nombre.normalize("NFD").replace(/[^A-Za-z0-9 ]+/g, "").trim() || "cliente") + " " + ds(new Date()) + ".png";
+    const file = new File([blob], nombre, { type: "image/png" });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], title: d.titulo }); return; }
+    const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = nombre;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 4000);
+  } catch (e) { if (e && e.name !== "AbortError") err("No se pudo compartir la imagen. Inténtalo de nuevo."); }
 }
 
 function lateHtml() {
@@ -210,7 +311,7 @@ function lateHtml() {
   if (!rows.length) return "";
   let h = '<h3 style="font-size:1.05rem;margin:12px 0 0">Atrasados (' + rows.length + ")</h3>";
   rows.forEach(({ c, v }) => {
-    h += '<div class="ev"><div class="b"><b>' + esc(c.clienteName) + "</b><small>Debe " + plural(v.length, "cuota", "cuotas") + " desde " + fmtKey(v[0]) + '</small></div><button class="ic" data-late="' + c.id + '">Cobrar atrasada</button></div>';
+    h += '<div class="ev"><div class="b"><b>' + esc(c.clienteName) + "</b><small>Debe " + plural(v.length, "cuota", "cuotas") + " desde " + fmtKey(v[0]) + '</small></div><button class="ic" data-rec="' + c.id + '">Saldo</button><button class="ic" data-late="' + c.id + '">Cobrar atrasada</button></div>';
   });
   return h;
 }
@@ -221,7 +322,7 @@ function dueHtml() {
   due.forEach((c) => {
     const paid = (c.pagos || []).includes(sel);
     h += '<div class="ev' + (paid ? " done" : "") + '"><div class="b"><b>' + esc(c.clienteName) + "</b><small>Cuota " + money(c.cuota) + ", paga " + esc(c.freq) + "</small></div>" +
-      '<button class="ic" data-pay="' + c.id + '">' + (paid ? "Reabrir" : "Cobrado") + "</button></div>";
+      '<button class="ic" data-rec="' + c.id + '">Saldo</button><button class="ic" data-pay="' + c.id + '">' + (paid ? "Reabrir" : "Cobrado") + "</button></div>";
   });
   return h;
 }
@@ -240,7 +341,7 @@ function paintCredits() {
   const done = (c) => (c.pagos || []).length >= c.cuotas;
   const act = credits.filter((c) => !done(c)), paid = credits.filter(done);
   const row = (c, fin) => '<div class="ev"><div class="b"><b>' + esc(c.clienteName) + "</b><small>" + (fin ? "Pagó las " + c.cuotas + " cuotas" : (c.pagos || []).length + " de " + c.cuotas + " cuotas cobradas") + ", " + money(c.cuota) + " " + esc(c.freq) + "</small>" +
-    (c.creadoPorName ? "<small>Abrió " + esc(c.creadoPorName) + "</small>" : "") + "</div></div>";
+    (c.creadoPorName ? "<small>Abrió " + esc(c.creadoPorName) + "</small>" : "") + '</div><button class="ic" data-rec="' + c.id + '">Saldo</button></div>';
   el.innerHTML = '<p class="muted" style="margin:0 0 4px">Activos (' + act.length + ")</p>" + (act.length ? act.map((c) => row(c, false)).join("") : '<p class="muted">No hay créditos activos.</p>') +
     '<p class="muted" style="margin:16px 0 4px">Ya pagaron (' + paid.length + ")</p>" + (paid.length ? paid.map((c) => row(c, true)).join("") : '<p class="muted">Aún nadie ha terminado de pagar.</p>');
 }
@@ -298,6 +399,74 @@ function paintClients() {
   paintCredSelect(); paintCredits();
 }
 
+/* ---------- catálogo (compartido entre cobradores) ---------- */
+function catalogView() {
+  return '<div class="card"><h3>Catálogo</h3><p class="err" id="caterr" role="alert"></p><div class="chips" id="secChips"></div>' +
+    '<form id="secForm" class="addsec"><input id="sn" required maxlength="40" placeholder="Nueva sección" aria-label="Nombre de la nueva sección"><button class="btn">Agregar</button></form></div>' +
+    '<div class="card" id="secBox" style="margin-top:16px" hidden><div class="mh"><h3 id="secName" style="text-transform:none"></h3><div id="secActs" style="display:flex;gap:6px"></div></div><div class="prods" id="prodGrid"></div>' +
+    '<form id="prodForm" style="margin-top:16px;border-top:1px solid var(--line)"><label for="pdn">Nuevo producto</label><input id="pdn" required maxlength="60" placeholder="Nombre">' +
+    '<label for="pdp">Precio</label><input id="pdp" type="number" min="0" step="1" inputmode="numeric" required>' +
+    '<label for="pdi">Foto (opcional)</label><input id="pdi" type="file" accept="image/*"><p style="margin:12px 0 0"><button class="btn">Guardar producto</button></p></form></div>';
+}
+
+function paintCatalog() {
+  const chips = $("secChips"); if (!chips) return;
+  const porNombre = (a, b) => a.name.localeCompare(b.name, "es");
+  const secs = secciones.slice().sort(porNombre);
+  if (!secs.some((s) => s.id === secSel)) secSel = secs.length ? secs[0].id : "";
+  $("caterr").textContent = catErr;
+  chips.innerHTML = secs.length
+    ? secs.map((s) => '<button type="button" class="chip" data-sec="' + s.id + '" aria-pressed="' + (s.id === secSel) + '">' + esc(s.name) + "</button>").join("")
+    : '<span class="muted">Aún no hay secciones. Crea la primera.</span>';
+  const s = secs.find((x) => x.id === secSel);
+  $("secBox").hidden = !s;
+  if (!s) return;
+  $("secName").textContent = s.name;
+  $("secActs").innerHTML = s.creadoPor === user.uid ? '<button class="ic" data-secren="' + s.id + '">Renombrar</button><button class="ic" data-secrm="' + s.id + '">Eliminar</button>' : "";
+  const list = productos.filter((p) => p.seccionId === s.id).sort(porNombre);
+  $("prodGrid").innerHTML = list.length ? list.map((p) => '<div class="prod">' +
+    (p.foto ? '<button type="button" class="phb" data-prph="' + p.id + '" aria-label="Ver foto"><img src="' + esc(p.foto) + '" alt="' + esc(p.name) + '"></button>' : '<div class="nofoto">Sin foto</div>') +
+    "<b>" + esc(p.name) + "</b><span>" + money(p.precio) + "</span>" +
+    (p.creadoPor === user.uid ? '<div><button class="ic" data-pred="' + p.id + '">Editar</button> <button class="ic" data-prrm="' + p.id + '" aria-label="Eliminar producto">✕</button></div>' : "") +
+    "</div>").join("") : '<p class="muted">Esta sección está vacía.</p>';
+}
+
+function catFail() {
+  catErr = "No se pudo cargar el catálogo. Revisa tu conexión y las reglas de Firestore.";
+  paintCatalog();
+}
+
+async function catalogClick(d) {
+  const fail = () => note("No se pudo guardar el cambio en el catálogo.");
+  if (d.sec) { secSel = d.sec; paintCatalog(); }
+  else if (d.secren) {
+    const s = secciones.find((x) => x.id === d.secren); if (!s) return;
+    const n = (prompt("Nuevo nombre de la sección", s.name) || "").trim().slice(0, 40);
+    if (n) updateDoc(doc(db, "catalogo", s.id), { name: n }).catch(fail);
+  } else if (d.secrm) {
+    const list = productos.filter((p) => p.seccionId === d.secrm);
+    if (!confirm("¿Eliminar esta sección? (" + plural(list.length, "producto", "productos") + ")")) return;
+    const refs = list.map((p) => doc(db, "productos", p.id)).concat(doc(db, "catalogo", d.secrm));
+    try {
+      for (let i = 0; i < refs.length; i += 400) {
+        const b = writeBatch(db);
+        refs.slice(i, i + 400).forEach((r) => b.delete(r));
+        await b.commit();
+      }
+    } catch (e) { fail(); }
+  } else if (d.pred) {
+    const p = productos.find((x) => x.id === d.pred); if (!p) return;
+    const n = prompt("Nombre del producto", p.name); if (n === null) return;
+    const v = prompt("Precio (solo números)", p.precio); if (v === null) return;
+    const num = v.replace(/\D/g, "");
+    updateDoc(doc(db, "productos", p.id), { name: n.trim().slice(0, 60) || p.name, precio: num ? +num : p.precio }).catch(fail);
+  } else if (d.prrm) {
+    if (confirm("¿Eliminar este producto?")) deleteDoc(doc(db, "productos", d.prrm)).catch(fail);
+  } else if (d.prph) {
+    const p = productos.find((x) => x.id === d.prph); if (p) showLb(p.foto, document.body);
+  }
+}
+
 /* ---------- editar cliente y fotos ---------- */
 function loadImg(file) {
   return new Promise((res, rej) => {
@@ -339,6 +508,7 @@ function paintXcred() {
     const n = (c.pagos || []).length, v = credStats(c, today).vencidas;
     return '<div class="ev"><div class="b"><b>Préstamo ' + money(c.monto) + "</b><small>" + (n >= c.cuotas ? "Pagó las " + c.cuotas + " cuotas" : n + " de " + c.cuotas + " cuotas cobradas") + ", " + money(c.cuota) + " " + esc(c.freq) + "</small>" +
       (v.length ? '<small style="color:var(--danger)">Debe ' + plural(v.length, "cuota", "cuotas") + " desde " + fmtKey(v[0]) + "</small>" : "") + "</div>" +
+      '<button type="button" class="ic" data-rec="' + c.id + '">Saldo</button>' +
       (v.length ? '<button type="button" class="ic" data-late="' + c.id + '">Cobrar atrasada</button>' : "") +
       (c.creadoPor === user.uid ? '<button type="button" class="ic" data-krm="' + c.id + '" aria-label="Eliminar crédito">✕</button>' : "") + "</div>";
   }).join("") : '<p class="muted" style="margin:0">Todavía no tiene créditos.</p>';
@@ -383,15 +553,15 @@ function closeClient() {
   if (fotosUnsub) fotosUnsub();
   fotosUnsub = null; editId = null; fotos = [];
   modalEl.innerHTML = ""; modalEl.hidden = true;
-  document.body.classList.remove("lock");
+  if (!reciboSt) document.body.classList.remove("lock");
 }
 
-function showLb(src) {
+function showLb(src, host = modalEl) {
   const d = document.createElement("div"); d.className = "lb";
   d.innerHTML = '<img alt="Foto ampliada">';
   d.querySelector("img").src = src;
   d.onclick = () => d.remove();
-  modalEl.appendChild(d);
+  host.appendChild(d);
 }
 
 async function deleteClient(id) {
@@ -405,7 +575,18 @@ async function deleteClient(id) {
   } catch (e) { note("No se pudo eliminar el cliente."); }
 }
 
-document.addEventListener("keydown", (e) => { if (e.key === "Escape" && editId) { const lb = modalEl.querySelector(".lb"); if (lb) lb.remove(); else closeClient(); } });
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  if (reciboSt) { closeRecibo(); return; }
+  if (editId) { const lb = modalEl.querySelector(".lb"); if (lb) lb.remove(); else closeClient(); }
+});
+
+reciboEl.addEventListener("click", (ev) => {
+  if (ev.target === reciboEl) { closeRecibo(); return; }
+  const b = ev.target.closest("button"); if (!b) return;
+  if (b.dataset.r === "close") closeRecibo();
+  else if (b.dataset.r === "share") compartirRecibo();
+});
 
 modalEl.addEventListener("click", (ev) => {
   if (ev.target === modalEl) { closeClient(); return; }
@@ -423,6 +604,7 @@ modalEl.addEventListener("click", (ev) => {
     updateDoc(cliDoc(c.id), { listaNegra: false, motivoNegra: "", ...stamp() }).catch(() => gerr("No se pudo guardar. Inténtalo de nuevo."));
   }
   else if (d.late) cobrarAtrasada(d.late);
+  else if (d.rec) showRecibo(d.rec);
   else if (d.krm) {
     if (confirm("¿Eliminar este crédito y su historial de cobros?")) deleteDoc(credDoc(d.krm)).catch(() => gerr("No se pudo eliminar el crédito."));
   }
@@ -475,7 +657,9 @@ function listen() {
       paintClients();
       if (editId) { if (clients.some((c) => c.id === editId)) { paintMav(); paintXneg(); } else closeClient(); }
     }, snapErr),
-    onSnapshot(credCol(), (snap) => { credits = snap.docs.map((d) => ({ id: d.id, ...d.data() })); paintCal(); paintDay(); paintCredits(); paintClientList(); paintXcred(); }, snapErr)
+    onSnapshot(credCol(), (snap) => { credits = snap.docs.map((d) => ({ id: d.id, ...d.data() })); paintCal(); paintDay(); paintCredits(); paintClientList(); paintXcred(); if (reciboSt) paintRecibo(); }, snapErr),
+    onSnapshot(collection(db, "catalogo"), (s) => { secciones = s.docs.map((d) => ({ id: d.id, ...d.data() })); catErr = ""; paintCatalog(); }, catFail),
+    onSnapshot(collection(db, "productos"), (s) => { productos = s.docs.map((d) => ({ id: d.id, ...d.data() })); paintCatalog(); }, catFail)
   ];
 }
 
@@ -504,8 +688,8 @@ async function migrar() {
 onAuthStateChanged(auth, async (u) => {
   user = u;
   unsubs.forEach((f) => f()); unsubs = [];
-  closeClient();
-  events = []; clients = []; credits = []; profile = null; errShown = false; alertsEl.innerHTML = "";
+  closeClient(); closeRecibo();
+  events = []; clients = []; credits = []; secciones = []; productos = []; secSel = ""; catErr = ""; profile = null; errShown = false; alertsEl.innerHTML = "";
   if (!u) { loginView(); return; }
   try {
     const s = await getDoc(doc(db, "users", u.uid));
@@ -604,13 +788,19 @@ app.addEventListener("click", async (ev) => {
   else if (d.day) { sel = d.day; paintCal(); paintDay(); }
   else if (d.done) { const e = events.find((x) => x.id === d.done); if (e) updateDoc(doc(db, "users", user.uid, "events", e.id), { done: !e.done }); }
   else if (d.rm) deleteDoc(doc(db, "users", user.uid, "events", d.rm));
+  else if (d.sec || d.secren || d.secrm || d.pred || d.prrm || d.prph) catalogClick(d);
   else if (d.cedit) openClient(d.cedit);
   else if (d.crm) deleteClient(d.crm);
   else if (d.f) { filtro = d.f; paintClientList(); }
   else if (d.late) cobrarAtrasada(d.late);
+  else if (d.rec) showRecibo(d.rec);
   else if (d.pay) {
     const c = credits.find((x) => x.id === d.pay);
-    if (c) markPaid(c, sel, !(c.pagos || []).includes(sel));
+    if (c) {
+      const was = (c.pagos || []).includes(sel);
+      markPaid(c, sel, !was);
+      if (!was) showRecibo(c.id, sel);
+    }
   }
 });
 
@@ -658,6 +848,23 @@ async function handleForm(f) {
       $("kerr").textContent = "";
       note("Crédito abierto para " + name + ".");
     } catch (e) { note("No se pudo abrir el crédito. Inténtalo de nuevo."); }
+  } else if (f === "secForm") {
+    try {
+      const r = doc(collection(db, "catalogo"));
+      secSel = r.id;
+      await setDoc(r, { name: $("sn").value.trim(), createdAt: Date.now(), creadoPor: user.uid, creadoPorName: myName() });
+      if ($("sn")) $("sn").value = "";
+    } catch (e) { note("No se pudo crear la sección. Inténtalo de nuevo."); }
+  } else if (f === "prodForm") {
+    const sec = secSel, file = $("pdi").files[0];
+    if (!sec) return;
+    try {
+      const data = { seccionId: sec, name: $("pdn").value.trim(), precio: +$("pdp").value, createdAt: Date.now(), creadoPor: user.uid, creadoPorName: myName() };
+      data.foto = file ? await shrink(file, 600, 0.7) : "";
+      await addDoc(collection(db, "productos"), data);
+      if ($("prodForm")) $("prodForm").reset();
+      note("Producto guardado.");
+    } catch (e) { note("No se pudo guardar el producto. Inténtalo de nuevo."); }
   } else if (f === "xform") {
     const id = editId; if (!id) return;
     const name = $("xn").value.trim();

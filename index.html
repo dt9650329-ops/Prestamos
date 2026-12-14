@@ -34,7 +34,7 @@ textarea{min-height:80px;resize:vertical}
 .mini i{width:10px;height:10px;border-radius:50%;background:var(--mark);flex:none}
 .card{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:20px}
 .tabs{display:flex;gap:6px;margin-bottom:16px;max-width:360px}
-.tabs button{flex:1;padding:10px;border:1px solid var(--line);background:transparent;border-radius:10px;cursor:pointer;font-weight:600}
+.tabs button{flex:1;min-width:0;padding:10px 4px;border:1px solid var(--line);background:transparent;border-radius:10px;cursor:pointer;font-weight:600}
 .tabs button[aria-selected="true"]{background:var(--ink);color:var(--bg);border-color:var(--ink)}
 .top{display:flex;align-items:center;gap:12px;margin-bottom:16px}
 .av{width:44px;height:44px;border-radius:50%;background:var(--mark);color:#14232B;display:grid;place-items:center;font:700 1.1rem "Bricolage Grotesque",sans-serif;flex:none;overflow:hidden}
@@ -85,6 +85,18 @@ a{color:var(--brand)}
 .fl{display:inline-block;margin:0;text-align:center;cursor:pointer}
 .modal{position:fixed;inset:0;z-index:20;background:rgba(0,0,0,.55);display:flex;align-items:flex-end;justify-content:center;padding-top:env(safe-area-inset-top,0px)}
 .modal[hidden]{display:none}
+.modal.top{z-index:25}
+.rsheet{max-width:420px}
+.rc{background:#fff;color:#14232B;border-radius:12px;padding:16px 16px 18px;border:1px solid #cfd8d5}
+.rh{display:flex;align-items:center;gap:12px;font:600 1.3rem "Source Sans 3",system-ui,sans-serif;padding-bottom:10px;border-bottom:2px solid #333;margin-bottom:8px}
+.rh svg{flex:none}
+.rw{display:grid;grid-template-columns:1fr 1fr;gap:12px;padding:3px 0}
+.rw span{color:#444}
+.rw b{font-weight:600;overflow-wrap:anywhere}
+.rw.nm b{grid-column:1/-1;font-weight:700;font-size:1.15rem}
+.rs{margin-top:14px;padding:10px 12px;border-radius:10px;text-align:center;font-weight:700;color:#fff}
+.rs.ok{background:#0F6B6B}
+.rs.mal{background:#B3362E}
 .sheet{background:var(--surface);width:100%;max-width:560px;max-height:92vh;overflow:auto;border-radius:20px 20px 0 0;padding:20px;padding-bottom:calc(20px + env(safe-area-inset-bottom,0px));border:1px solid var(--line)}
 @media(min-width:700px){.modal{align-items:center}.sheet{border-radius:20px}}
 .pr{display:flex;align-items:center;gap:14px;margin-bottom:4px}
@@ -95,17 +107,27 @@ a{color:var(--brand)}
 .ph .x{position:absolute;top:4px;right:4px;background:var(--surface)}
 .lb{position:fixed;inset:0;z-index:30;background:rgba(0,0,0,.92);display:grid;place-items:center;padding:12px}
 .lb img{max-width:100%;max-height:100%;object-fit:contain}
+.addsec{display:flex;gap:8px;margin-top:12px}
+.addsec .btn{flex:none}
+.prods{display:grid;grid-template-columns:repeat(auto-fill,minmax(130px,1fr));gap:12px}
+.prods>p{grid-column:1/-1;margin:0}
+.prod{display:flex;flex-direction:column;gap:4px;min-width:0;overflow-wrap:anywhere}
+.prod .phb,.prod .nofoto{width:100%;aspect-ratio:1;border-radius:10px;border:1px solid var(--line);padding:0;overflow:hidden;background:none}
+.prod .phb{cursor:pointer}
+.prod img{width:100%;height:100%;object-fit:cover;display:block}
+.prod .nofoto{display:grid;place-items:center;color:var(--muted)}
 body.lock{overflow:hidden}
 </style>
 </head>
 <body>
 <div class="wrap"><div class="alerts" id="alerts" role="status" aria-live="polite"></div><main id="app"><p class="muted">Cargando…</p></main></div>
 <div class="modal" id="modal" hidden></div>
+<div class="modal top" id="recibo" hidden></div>
 <script src="https://cdn.jsdelivr.net/npm/eruda@3.4.1"></script>
 <script>
 eruda.init();
 addEventListener("error", function (e) { var t = e.target; if (t && (t.src || t.href)) console.error("No cargó: " + (t.src || t.href)); }, true);
 </script>
-<script type="module" src="index.js?v=3"></script>
+<script type="module" src="index.js?v=5"></script>
 </body>
 </html>
