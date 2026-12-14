@@ -59,7 +59,13 @@ function planHtml(monto, freq) {
 }
 
 // Totales de un crédito. Los créditos viejos no tienen "total": se calcula cuota × cuotas y la última cuota es igual a las demás.
-const totalCredito = (c) => c.total != null ? +c.total : (+c.cuota || 0) * (+c.cuotas || 0);
+const totalCredito = (c) => {
+  if (c.freq === "unico") { // si se pasa de la fecha, el interés sigue subiendo hasta el 20 %
+    const hoy = ds(new Date());
+    return +c.monto + (c.liquidado ? +c.monto * RECARGO / 100 : interesAl(+c.monto, c.plan, c.desde, hoy > c.inicio ? hoy : c.inicio).interes);
+  }
+  return c.total != null ? +c.total : (+c.cuota || 0) * (+c.cuotas || 0);
+};
 const ultimaCuota = (c) => totalCredito(c) - (+c.cuota || 0) * ((+c.cuotas || 1) - 1);
 function valorCuotaDe(c, k) { const s = schedule(c); return s.length && s[s.length - 1] === k ? ultimaCuota(c) : (+c.cuota || 0); }
 function cobradoDe(c, pagos) { return schedule(c).reduce((a, k) => a + (pagos.includes(k) ? valorCuotaDe(c, k) : 0), 0); }
@@ -172,7 +178,7 @@ function paintDay() {
   list.innerHTML = dueHtml() + lateHtml() + h;
 }
 
-const STEP = { diario: 1, semanal: 7, quincenal: 15 };
+const STEP = { diario: 1, semanal: 7, quincenal: 15, unico: 1 };
 const money = (n) => "$" + Number(n || 0).toLocaleString("es-CO");
 // WhatsApp: número del negocio y enlaces con el mensaje ya escrito (quien lo toca solo pulsa "enviar").
 const WA_NEGOCIO = "573126687091", WA_NEGOCIO_TXT = "312 668 7091";
@@ -255,7 +261,50 @@ function markPaid(c, k, paid) {
 }
 
 // Liquidación anticipada: el 20 % se reparte entre los días del plan y solo se cobra el interés de los días usados.
+/* ---------- pago único en una fecha (interés solo por los días usados) ---------- */
+function interesAl(monto, plan, desde, k) {
+  const a = dayNum(desde), n = dayNum(k), recargo = monto * RECARGO / 100;
+  let usados = n - a, largo = 28;
+  if (plan === "diario") { largo = PLANES.diario.cuotas; usados = 0; for (let i = a + 1; i <= n; i++) if ((i + 4) % 7 !== 0) usados++; }
+  usados = Math.max(1, Math.min(usados, largo));
+  return { usados, largo, recargo, interes: Math.min(recargo, Math.ceil(recargo * usados / largo / REDONDEO) * REDONDEO) };
+}
+function fechaValida(plan, k, desde = ds(new Date())) {
+  if (!k || !PLANES[plan]) return false;
+  let fin = dayNum(desde), c = 0;
+  if (plan !== "diario") fin += 28; else while (c < PLANES.diario.cuotas) if ((++fin + 4) % 7 !== 0) c++;
+  return dayNum(k) > dayNum(ds(new Date())) && dayNum(k) <= fin;
+}
+function creditoUnico(monto, plan, fecha, desde = ds(new Date())) {
+  const total = monto + interesAl(monto, plan, desde, fecha).interes;
+  return { freq: "unico", cuotas: 1, cuota: total, total, inicio: fecha, plan, desde };
+}
+function planTxt(c) { return c.freq === "unico" ? "pago único el " + fmtKey(c.inicio) : money(c.cuota) + " " + esc(c.freq); }
+
+// Fecha que el cliente escogió en su página (llega en la nota de la solicitud).
+function fuHtml(s) {
+  const m = String(s.nota || "").match(/Piensa pagar todo el (\d\d)\/(\d\d)\/(\d{4})/);
+  const k = m ? m[3] + "-" + m[2] + "-" + m[1] : "", v = fechaValida(s.freq, k) ? k : "";
+  return '<label for="sf-' + s.id + '">Paga todo en una fecha (opcional)</label><input id="sf-' + s.id + '" type="date" value="' + v + '">' +
+    (v ? "<small>Si apruebas hoy, ese día paga " + money(creditoUnico(+s.monto, s.freq, v).total) + ". Déjalo vacío para cobrar por cuotas.</small>" : "");
+}
+
+async function fijarFecha(id) {
+  const c = credits.find((x) => x.id === id), k = $("rfu") ? $("rfu").value : "";
+  if (!c || c.liquidado || (c.pagos || []).length) return;
+  const plan = c.plan || c.freq, desde = c.desde || ds(new Date(c.createdAt || Date.now()));
+  const err = (m) => { const e = $("rerr"); if (e) e.textContent = m; };
+  if (!+c.monto || !fechaValida(plan, k, desde)) return err("Elige una fecha después de hoy y dentro del plazo del préstamo.");
+  const u = creditoUnico(+c.monto, plan, k, desde);
+  if (!confirm("¿" + c.clienteName + " paga todo el " + fmtKey(k) + ": " + money(u.total) + "? Esto reemplaza las cuotas.")) return;
+  try { await updateDoc(credDoc(id), u); } catch (e) { err("No se pudo guardar. Inténtalo de nuevo."); }
+}
+
 function liqData(c, k) {
+  if (c.freq === "unico") {
+    const monto = +c.monto, q = interesAl(monto, c.plan, c.desde, k);
+    return { ...q, descuento: q.recargo - q.interes, aPagar: monto + q.interes, pagado: 0, saldo: monto + q.interes };
+  }
   const total = totalCredito(c), monto = +c.monto || total / (1 + RECARGO / 100), recargo = Math.max(0, total - monto);
   const pagos = c.pagos || [], pagado = Math.min(total, schedule(c).length ? cobradoDe(c, pagos) : (+c.cuota || 0) * pagos.length);
   const n = dayNum(k), s0 = dayNum(c.inicio);
@@ -272,7 +321,8 @@ function liqBox(c) {
   if (c.liquidado || reciboSt.extra || (c.pagos || []).length >= c.cuotas) return "";
   const L = liqData(c, ds(new Date()));
   return '<p class="muted" style="margin:10px 0 0"><b>Si liquida hoy</b> (día ' + L.usados + " de " + L.largo + "): interés " + money(L.interes) + " de " + money(L.recargo) + ", descuento " + money(L.descuento) + ". Paga " + money(L.saldo) + ' hoy.</p>' +
-    '<div class="acts"><button class="btn" data-r="liq">Registrar liquidación</button></div>';
+    '<div class="acts"><button class="btn" data-r="liq">Registrar liquidación</button></div>' +
+    ((c.pagos || []).length ? "" : '<label for="rfu">¿Quedó de pagar todo en una fecha?</label><input id="rfu" type="date" value="' + (c.freq === "unico" ? c.inicio : "") + '"><div class="acts"><button class="btn ghost" data-r="fu">Guardar fecha de pago</button></div>');
 }
 
 async function liquidar(id) {
@@ -287,6 +337,7 @@ async function liquidar(id) {
 
 function cobrarAtrasada(id) {
   const c = credits.find((x) => x.id === id); if (!c) return;
+  if (c.freq === "unico") return liquidar(id);
   const v = credStats(c, ds(new Date())).vencidas;
   if (v.length) { markPaid(c, v[0], true); showRecibo(c.id, v[0]); }
 }
@@ -298,7 +349,7 @@ function reciboData(c, st) {
   const cuota = +c.cuota || 0, cuotas = +c.cuotas || 0, pagadas = pagos.length;
   const lq = c.liquidado, total = totalCredito(c) - (lq ? +lq.descuento || 0 : 0), pagado = lq ? total : Math.min(total, schedule(c).length ? cobradoDe(c, pagos) : cuota * pagadas), rest = lq ? 0 : Math.max(0, cuotas - pagadas);
   const atr = credStats({ ...c, pagos }, ds(new Date())).vencidas.length;
-  const estado = lq ? { t: "Liquidado el " + fmtKey(lq.fecha) + " (pagó antes)", ok: true } : rest === 0 ? { t: "Pagado completo", ok: true } : atr ? { t: "Atrasado: debe " + plural(atr, "cuota", "cuotas"), ok: false } : { t: "Al día", ok: true };
+  const estado = lq ? { t: "Liquidado el " + fmtKey(lq.fecha) + (c.freq === "unico" ? "" : " (pagó antes)"), ok: true } : rest === 0 ? { t: "Pagado completo", ok: true } : atr ? { t: "Atrasado: debe " + plural(atr, "cuota", "cuotas"), ok: false } : { t: "Al día", ok: true };
   return {
     titulo: st.titulo, nombre: c.clienteName || "", estado,
     items: [
@@ -399,7 +450,7 @@ function lateHtml() {
   if (!rows.length) return "";
   let h = '<h3 style="font-size:1.05rem;margin:12px 0 0">Atrasados (' + rows.length + ")</h3>";
   rows.forEach(({ c, v }) => {
-    h += '<div class="ev"><div class="b"><b>' + esc(c.clienteName) + "</b><small>Debe " + plural(v.length, "cuota", "cuotas") + " desde " + fmtKey(v[0]) + '</small></div><button class="ic" data-rec="' + c.id + '">Saldo</button><button class="ic" data-late="' + c.id + '">Cobrar atrasada</button></div>';
+    h += '<div class="ev"><div class="b"><b>' + esc(c.clienteName) + "</b><small>" + (c.freq === "unico" ? "Debía pagar el " + fmtKey(c.inicio) + ". Hoy debe " + money(totalCredito(c)) : "Debe " + plural(v.length, "cuota", "cuotas") + " desde " + fmtKey(v[0])) + '</small></div><button class="ic" data-rec="' + c.id + '">Saldo</button><button class="ic" data-late="' + c.id + '">Cobrar atrasada</button></div>';
   });
   return h;
 }
@@ -409,7 +460,7 @@ function dueHtml() {
   let h = '<h3 style="font-size:1.05rem;margin:4px 0 0">A cobrar (' + due.length + ")</h3>";
   due.forEach((c) => {
     const paid = (c.pagos || []).includes(sel);
-    h += '<div class="ev' + (paid ? " done" : "") + '"><div class="b"><b>' + esc(c.clienteName) + "</b><small>Cuota " + money(valorCuotaDe(c, sel)) + ", paga " + esc(c.freq) + "</small></div>" +
+    h += '<div class="ev' + (paid ? " done" : "") + '"><div class="b"><b>' + esc(c.clienteName) + "</b><small>" + (c.freq === "unico" ? "Paga todo: " + money(totalCredito(c)) : "Cuota " + money(valorCuotaDe(c, sel)) + ", paga " + esc(c.freq)) + "</small></div>" +
       '<button class="ic" data-rec="' + c.id + '">Saldo</button><button class="ic" data-pay="' + c.id + '">' + (paid ? "Reabrir" : "Cobrado") + "</button></div>";
   });
   return h;
@@ -428,7 +479,7 @@ function paintCredits() {
   const el = $("credList"); if (!el) return;
   const done = (c) => c.liquidado || (c.pagos || []).length >= c.cuotas;
   const act = credits.filter((c) => !done(c)), paid = credits.filter(done);
-  const row = (c, fin) => '<div class="ev"><div class="b"><b>' + esc(c.clienteName) + "</b><small>" + (fin ? (c.liquidado ? "Liquidó el " + fmtKey(c.liquidado.fecha) + " pagando antes" : "Pagó las " + c.cuotas + " cuotas") : (c.pagos || []).length + " de " + c.cuotas + " cuotas cobradas") + ", " + money(c.cuota) + " " + esc(c.freq) + ". Total " + money(totalCredito(c) - (c.liquidado ? +c.liquidado.descuento || 0 : 0)) + "</small>" +
+  const row = (c, fin) => '<div class="ev"><div class="b"><b>' + esc(c.clienteName) + "</b><small>" + (fin ? (c.liquidado ? "Liquidó el " + fmtKey(c.liquidado.fecha) + (c.freq === "unico" ? "" : " pagando antes") : "Pagó las " + c.cuotas + " cuotas") : (c.pagos || []).length + " de " + c.cuotas + " cuotas cobradas") + ", " + planTxt(c) + ". Total " + money(totalCredito(c) - (c.liquidado ? +c.liquidado.descuento || 0 : 0)) + "</small>" +
     (c.creadoPorName ? "<small>Abrió " + esc(c.creadoPorName) + "</small>" : "") + '</div><button class="ic" data-rec="' + c.id + '">Saldo</button></div>';
   el.innerHTML = '<p class="muted" style="margin:0 0 4px">Activos (' + act.length + ")</p>" + (act.length ? act.map((c) => row(c, false)).join("") : '<p class="muted">No hay créditos activos.</p>') +
     '<p class="muted" style="margin:16px 0 4px">Ya pagaron (' + paid.length + ")</p>" + (paid.length ? paid.map((c) => row(c, true)).join("") : '<p class="muted">Aún nadie ha terminado de pagar.</p>');
@@ -506,6 +557,7 @@ function solCard(s) {
     (s.nota ? "<small>Nota: " + esc(s.nota) + "</small>" : "") +
     "<small>Pedida el " + new Date(s.creadoEn || 0).toLocaleDateString("es-CO") + "</small>" +
     (pl ? '<label for="si-' + s.id + '">Primer cobro</label><input id="si-' + s.id + '" type="date" value="' + ds(dia) + '">' : "") +
+    (pl ? fuHtml(s) : "") +
     '<div class="acts" style="margin-top:10px">' + (pl ? '<button class="btn" data-solok="' + s.id + '">Aprobar y abrir crédito</button>' : "") +
     '<button class="btn ghost" data-solno="' + s.id + '">Rechazar</button></div></div>';
 }
@@ -532,15 +584,18 @@ async function aprobarSolicitud(id) {
   if (cl && cl.listaNegra) { note("Este cliente está en la lista negra. Quítalo de ahí para aprobar el crédito."); return; }
   const inp = $("si-" + id), inicio = inp ? inp.value : "";
   if (!inicio) { note("Elige la fecha del primer cobro."); return; }
-  if (!confirm("¿Aprobar " + money(s.monto) + " para " + s.nombre + "? Pagará " + money(pl.total) + ".")) return;
+  const fu = $("sf-" + id) ? $("sf-" + id).value : "";
+  if (fu && !fechaValida(s.freq, fu)) { note("La fecha de pago único debe ser después de hoy y dentro del plazo."); return; }
+  const u = fu ? creditoUnico(+s.monto, s.freq, fu) : null;
+  if (!confirm("¿Aprobar " + money(s.monto) + " para " + s.nombre + "? Pagará " + money(u ? u.total : pl.total) + (u ? " el " + fmtKey(fu) : "") + ".")) return;
   try {
     const b = writeBatch(db), cref = doc(credCol());
     if (!cl) b.set(cliDoc(s.clienteUid), { name: s.nombre, phone: s.telefono || "", barrio: "", address: s.direccion || "", note: "", createdAt: Date.now(), creadoPor: user.uid, creadoPorName: myName(), origen: "solicitud" });
-    b.set(cref, { clienteId: s.clienteUid, clienteName: s.nombre, monto: +s.monto, cuota: pl.cuota, cuotas: pl.cuotas, total: pl.total, freq: s.freq, inicio, pagos: [], createdAt: Date.now(), creadoPor: user.uid, creadoPorName: myName(), solicitudId: id });
+    b.set(cref, { clienteId: s.clienteUid, clienteName: s.nombre, monto: +s.monto, cuota: pl.cuota, cuotas: pl.cuotas, total: pl.total, freq: s.freq, inicio, ...u, pagos: [], createdAt: Date.now(), creadoPor: user.uid, creadoPorName: myName(), solicitudId: id });
     b.update(doc(db, "solicitudes", id), { estado: "aprobada", creditoId: cref.id, revisadaPor: user.uid, revisadaPorName: myName(), revisadaEn: Date.now() });
     await b.commit();
     const msg = "Hola " + s.nombre + ", aprobamos tu solicitud de " + money(s.monto) + ". Con el " + RECARGO + " % pagas en total " + money(pl.total) + ": " + pl.detalle + ", desde el " + inicio.split("-").reverse().join("/") + ". Cualquier duda, escríbenos al " + WA_NEGOCIO_TXT + ".";
-    note("Solicitud aprobada. Crédito abierto para " + s.nombre + ".", waUrl(s.telefono || (cl && cl.phone), msg), "Avisar por WhatsApp");
+    note("Solicitud aprobada. Crédito abierto para " + s.nombre + ".", waUrl(s.telefono || (cl && cl.phone), u ? "Hola " + s.nombre + ", aprobamos tu solicitud de " + money(s.monto) + ". Pagas todo el " + fmtKey(fu) + ": " + money(u.total) + "." : msg), "Avisar por WhatsApp");
   } catch (e) { note("No se pudo aprobar la solicitud. Revisa tu conexión y las reglas de Firestore."); }
 }
 
@@ -661,7 +716,7 @@ function paintXcred() {
   const mine = credits.filter((c) => c.clienteId === editId), today = ds(new Date());
   el.innerHTML = mine.length ? mine.map((c) => {
     const n = (c.pagos || []).length, v = credStats(c, today).vencidas;
-    return '<div class="ev"><div class="b"><b>Préstamo ' + money(c.monto) + "</b><small>" + (n >= c.cuotas ? "Pagó las " + c.cuotas + " cuotas" : n + " de " + c.cuotas + " cuotas cobradas") + ", " + money(c.cuota) + " " + esc(c.freq) + ". Total " + money(totalCredito(c)) + "</small>" +
+    return '<div class="ev"><div class="b"><b>Préstamo ' + money(c.monto) + "</b><small>" + (n >= c.cuotas ? "Pagó las " + c.cuotas + " cuotas" : n + " de " + c.cuotas + " cuotas cobradas") + ", " + planTxt(c) + ". Total " + money(totalCredito(c)) + "</small>" +
       (v.length ? '<small style="color:var(--danger)">Debe ' + plural(v.length, "cuota", "cuotas") + " desde " + fmtKey(v[0]) + "</small>" : "") + "</div>" +
       '<button type="button" class="ic" data-rec="' + c.id + '">Saldo</button>' +
       (v.length ? '<button type="button" class="ic" data-late="' + c.id + '">Cobrar atrasada</button>' : "") +
@@ -742,6 +797,7 @@ reciboEl.addEventListener("click", (ev) => {
   if (b.dataset.r === "close") closeRecibo();
   else if (b.dataset.r === "share") compartirRecibo();
   else if (b.dataset.r === "liq") liquidar(reciboSt.id);
+  else if (b.dataset.r === "fu") fijarFecha(reciboSt.id);
 });
 
 modalEl.addEventListener("click", (ev) => {
@@ -956,7 +1012,8 @@ app.addEventListener("click", async (ev) => {
   else if (d.rec) showRecibo(d.rec);
   else if (d.pay) {
     const c = credits.find((x) => x.id === d.pay);
-    if (c) {
+    if (c && c.freq === "unico") liquidar(c.id);
+    else if (c) {
       const was = (c.pagos || []).includes(sel);
       markPaid(c, sel, !was);
       if (!was) showRecibo(c.id, sel);
