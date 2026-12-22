@@ -529,7 +529,7 @@ function paintClientList() {
   let h = rows.length ? "" : '<p class="muted">' + (!clients.length ? "Aún no tienes clientes. Agrega el primero." : filtro !== "todos" && !s ? "Nadie en esta lista por ahora." : "Ningún cliente coincide con tu búsqueda.") + "</p>";
   rows.forEach((c) => {
     const place = [c.address, c.barrio].filter(Boolean).join(", "), meta = who(c);
-    h += '<div class="ev">' + cavHtml(c, false) + '<div class="b"><b>' + esc(c.name) + "</b>" + tagHtml(c, info.get(c.id)) + (place ? "<small>" + esc(place) + "</small>" : "") +
+    h += '<div class="ev" data-cperfil="' + c.id + '">' + cavHtml(c, false) + '<div class="b"><b><button type="button" class="nm" data-cperfil="' + c.id + '">' + esc(c.name) + "</button></b>" + tagHtml(c, info.get(c.id)) + (place ? "<small>" + esc(place) + "</small>" : "") +
       (c.phone ? '<small>' + (waUrl(c.phone, "Hola " + c.name + ", te escribimos de Servi Crédito. ¿Cómo estás? Cualquier duda, escríbenos al " + WA_NEGOCIO_TXT + ".") ? '<a href="' + esc(waUrl(c.phone, "Hola " + c.name + ", te escribimos de Servi Crédito. ¿Cómo estás? Cualquier duda, escríbenos al " + WA_NEGOCIO_TXT + ".")) + '" target="_blank" rel="noopener">' + esc(c.phone) + '</a>' : esc(c.phone)) + ' · <a href="tel:' + esc(c.phone) + '">Llamar</a></small>' : "") + (c.note ? "<small>" + esc(c.note) + "</small>" : "") +
       (meta ? "<small>" + esc(meta) + "</small>" : "") + "</div>" +
       '<button class="ic" data-cedit="' + c.id + '">Editar</button>' +
@@ -769,9 +769,63 @@ function openClient(id) {
   }, () => { const e = $("gerr"); if (e) e.textContent = "No se pudieron cargar las fotos."; });
 }
 
+/* ---------- perfil del cliente: datos, créditos activos y saldados, historial de atrasos ---------- */
+let perfilId = null;
+function openPerfil(id) {
+  if (!clients.some((x) => x.id === id)) return;
+  perfilId = id;
+  modalEl.innerHTML = '<div class="sheet" role="dialog" aria-modal="true" aria-labelledby="mt"><div id="perfilBox"></div></div>';
+  modalEl.hidden = false; document.body.classList.add("lock");
+  paintPerfil();
+}
+
+function paintPerfil() {
+  const box = $("perfilBox"), c = clients.find((x) => x.id === perfilId); if (!box || !c) return;
+  const today = ds(new Date()), info = categoria(c, today), mine = credits.filter((x) => x.clienteId === c.id);
+  const done = (k) => k.liquidado || (k.pagos || []).length >= k.cuotas;
+  const act = mine.filter((k) => !done(k)), fin = mine.filter(done);
+  const atrasos = [];
+  mine.forEach((k) => {
+    const pagos = k.pagos || [], en = k.pagosEn || {};
+    schedule(k).forEach((f) => {
+      if (pagos.includes(f)) {
+        const r = en["d" + f.replace(/-/g, "")], dias = r && r.t ? dayNum(ds(new Date(r.t))) - dayNum(f) : 0;
+        if (dias > GRACIA) atrasos.push({ f, dias, pago: ds(new Date(r.t)), k, abierto: false });
+      } else if (f < today && !k.liquidado) atrasos.push({ f, dias: dayNum(today) - dayNum(f), k, abierto: true });
+    });
+    if (k.freq === "unico" && k.liquidado && k.liquidado.fecha) { const dias = dayNum(k.liquidado.fecha) - dayNum(k.inicio); if (dias > GRACIA) atrasos.push({ f: k.inicio, dias, pago: k.liquidado.fecha, k, abierto: false }); }
+  });
+  atrasos.sort((a, b) => b.f.localeCompare(a.f));
+  const fila = (k, terminado) => {
+    const v = credStats(k, today).vencidas, prox = schedule(k).find((f) => !(k.pagos || []).includes(f) && f >= today);
+    return '<div class="ev"><div class="b"><b>Préstamo ' + money(k.monto) + "</b><small>" +
+      (terminado ? (k.liquidado ? "Liquidó el " + fmtKey(k.liquidado.fecha) + (k.freq === "unico" ? "" : " pagando antes") : "Pagó las " + k.cuotas + " cuotas") : (k.pagos || []).length + " de " + k.cuotas + " cuotas cobradas") +
+      ", " + planTxt(k) + ". Total " + money(totalCredito(k) - (k.liquidado ? +k.liquidado.descuento || 0 : 0)) + "</small>" +
+      (!terminado && prox ? "<small>Próxima cuota: " + fmtKey(prox) + " · " + money(valorCuotaDe(k, prox)) + "</small>" : "") +
+      (v.length ? '<small style="color:var(--danger)">Debe ' + plural(v.length, "cuota", "cuotas") + " desde " + fmtKey(v[0]) + "</small>" : "") + "</div>" +
+      '<button type="button" class="ic" data-rec="' + k.id + '">Saldo</button>' + (v.length ? '<button type="button" class="ic" data-late="' + k.id + '">Cobrar atrasada</button>' : "") + "</div>";
+  };
+  const place = [c.address, c.barrio].filter(Boolean).join(", "), wa = c.phone ? waUrl(c.phone, "Hola " + c.name + ", te escribimos de Servi Crédito. ¿Cómo estás?") : "";
+  const tarde = atrasos.filter((a) => !a.abierto).length, abiertas = atrasos.filter((a) => a.abierto).length;
+  const h3 = '<h3 style="margin-top:22px;font-size:1.05rem">';
+  box.innerHTML = '<div class="mh"><h3 id="mt">Perfil del cliente</h3><button type="button" class="ic" data-m="close" aria-label="Cerrar">✕</button></div>' +
+    '<div class="ev" style="border:0">' + cavHtml(c, false) + '<div class="b"><b>' + esc(c.name) + "</b>" + tagHtml(c, info) + (place ? "<small>" + esc(place) + "</small>" : "") +
+    (c.phone ? '<small><a href="tel:' + esc(c.phone) + '">' + esc(c.phone) + "</a>" + (wa ? ' · <a href="' + esc(wa) + '" target="_blank" rel="noopener">WhatsApp</a>' : "") + "</small>" : "") +
+    (c.note ? "<small>" + esc(c.note) + "</small>" : "") + "<small>" + esc(who(c)) + "</small></div></div>" +
+    '<div class="acts" style="margin-top:8px"><button type="button" class="btn ghost" data-m="editar">Editar datos y fotos</button></div>' +
+    h3 + "Créditos activos (" + act.length + ")</h3>" + (act.length ? act.map((k) => fila(k, false)).join("") : '<p class="muted" style="margin:0">No tiene créditos activos.</p>') +
+    h3 + "Ya saldados (" + fin.length + ")</h3>" + (fin.length ? fin.map((k) => fila(k, true)).join("") : '<p class="muted" style="margin:0">Todavía no ha saldado ninguno.</p>') +
+    h3 + "Historial de atrasos</h3>" +
+    '<p class="muted" style="margin:4px 0 8px">' + (atrasos.length ? "Pagó tarde " + plural(tarde, "cuota", "cuotas") + (abiertas ? " y tiene " + plural(abiertas, "cuota", "cuotas") + " sin pagar." : ".") : "Nunca se ha atrasado en una cuota.") + "</p>" +
+    atrasos.slice(0, 30).map((a) => '<div class="ev"><div class="b"><b>Cuota del ' + fmtKey(a.f) + "</b><small>Préstamo " + money(a.k.monto) + " · " +
+      (a.abierto ? '<span style="color:var(--danger)">sin pagar, lleva ' + plural(a.dias, "día", "días") + " de atraso</span>" : "pagó el " + fmtKey(a.pago) + ", " + plural(a.dias, "día", "días") + " tarde") + "</small></div></div>").join("") +
+    (atrasos.length > 30 ? '<p class="muted">… y ' + (atrasos.length - 30) + " más.</p>" : "") +
+    '<p class="muted" style="font-size:.8rem;margin:10px 0 0">Cuenta como atraso pagar más de ' + plural(GRACIA, "día", "días") + " después de la fecha de la cuota.</p>";
+}
+
 function closeClient() {
   if (fotosUnsub) fotosUnsub();
-  fotosUnsub = null; editId = null; fotos = [];
+  fotosUnsub = null; editId = null; perfilId = null; fotos = [];
   modalEl.innerHTML = ""; modalEl.hidden = true;
   if (!reciboSt) document.body.classList.remove("lock");
 }
@@ -816,6 +870,7 @@ modalEl.addEventListener("click", (ev) => {
   const d = b.dataset;
   const gerr = (m) => { const e = $("gerr"); if (e) e.textContent = m; };
   if (d.m === "close") closeClient();
+  else if (d.m === "editar") { const id = perfilId; closeClient(); if (id) openClient(id); }
   else if (d.m === "black") {
     const c = clients.find((x) => x.id === editId); if (!c) return;
     if (!confirm("¿Mandar a " + c.name + " a la lista negra? No se le podrán abrir más créditos.")) return;
@@ -879,7 +934,7 @@ function listen() {
       paintClients(); paintSolicitudes();
       if (editId) { if (clients.some((c) => c.id === editId)) { paintMav(); paintXneg(); } else closeClient(); }
     }, snapErr),
-    onSnapshot(credCol(), (snap) => { credits = snap.docs.map((d) => ({ id: d.id, ...d.data() })); paintCal(); paintDay(); paintCredits(); paintClientList(); paintXcred(); if (reciboSt) paintRecibo(); }, snapErr),
+    onSnapshot(credCol(), (snap) => { credits = snap.docs.map((d) => ({ id: d.id, ...d.data() })); paintCal(); paintDay(); paintCredits(); paintClientList(); paintXcred(); if (perfilId) paintPerfil(); if (reciboSt) paintRecibo(); }, snapErr),
     onSnapshot(collection(db, "catalogo"), (s) => { secciones = s.docs.map((d) => ({ id: d.id, ...d.data() })); catErr = ""; paintCatalog(); }, catFail),
     onSnapshot(collection(db, "productos"), (s) => { productos = s.docs.map((d) => ({ id: d.id, ...d.data() })); paintCatalog(); }, catFail),
     onSnapshot(collection(db, "solicitudes"), (s) => { solicitudes = s.docs.map((d) => ({ id: d.id, ...d.data() })); solErr = ""; paintSolicitudes(); },
@@ -996,6 +1051,8 @@ async function deleteAccount() {
 }
 
 app.addEventListener("click", async (ev) => {
+  const fila = ev.target.closest("[data-cperfil]");
+  if (fila && !ev.target.closest("a, button, input, select, label")) { openPerfil(fila.dataset.cperfil); return; }
   const b = ev.target.closest("button"); if (!b) return;
   const d = b.dataset;
   if (d.act === "google") googleLogin();
@@ -1015,6 +1072,7 @@ app.addEventListener("click", async (ev) => {
   else if (d.solok) aprobarSolicitud(d.solok);
   else if (d.solno) rechazarSolicitud(d.solno);
   else if (d.sec || d.secren || d.secrm || d.pred || d.prrm || d.prph) catalogClick(d);
+  else if (d.cperfil) openPerfil(d.cperfil);
   else if (d.cedit) openClient(d.cedit);
   else if (d.crm) deleteClient(d.crm);
   else if (d.f) { filtro = d.f; paintClientList(); }
