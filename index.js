@@ -41,30 +41,39 @@ const PLANES = {
 
 // Devuelve el total a pagar (monto + 20 % exacto) y cómo se reparte en cuotas; null si el monto o el plan no son válidos.
 // libre = true (solo en el formulario del cobrador): acepta cualquier monto entero entre $10.000 y $50.000.000.
-function planPrestamo(monto, freq, libre = false) {
+function planPrestamo(monto, freq, libre = false, meses = 1) {
   const p = PLANES[freq];
-  if (!p || (libre ? !(Number.isInteger(monto) && monto >= 10000 && monto <= 50000000) : !MONTOS.includes(monto))) return null;
-  const recargo = monto * RECARGO / 100, total = monto + recargo;
-  const cuota = Math.ceil(total / p.cuotas / REDONDEO) * REDONDEO;
-  const ultima = total - cuota * (p.cuotas - 1);
-  const detalle = ultima === cuota ? p.corto + " de " + money(cuota) : p.corto + ": " + (p.cuotas - 1) + " de " + money(cuota) + " y la última de " + money(ultima);
-  return { cuotas: p.cuotas, cuota, ultima, total, recargo, detalle };
+  if (!p || ![1, 2].includes(meses) || (libre ? !(Number.isInteger(monto) && monto >= 10000 && monto <= 50000000) : !MONTOS.includes(monto))) return null;
+  const n = p.cuotas * meses, corto = n + " " + p.corto.replace(/^\d+ /, "");
+  const recargo = monto * RECARGO / 100 * meses, total = monto + recargo; // 20 % por cada mes
+  const cuota = Math.ceil(total / n / REDONDEO) * REDONDEO;
+  const ultima = total - cuota * (n - 1);
+  const detalle = ultima === cuota ? corto + " de " + money(cuota) : corto + ": " + (n - 1) + " de " + money(cuota) + " y la última de " + money(ultima);
+  return { cuotas: n, cuota, ultima, total, recargo, detalle, meses };
 }
 
-function planHtml(monto, freq, libre = false) {
-  const pl = planPrestamo(monto, freq, libre);
+function planHtml(monto, freq, libre = false, meses = 1, fecha = "") {
+  const pl = planPrestamo(monto, freq, libre, meses);
   if (!pl) return '<p class="muted" style="margin:0">Elige el monto para ver cuánto va a pagar.</p>';
-  return '<dl class="pl"><dt>Monto prestado</dt><dd>' + money(monto) + "</dd>" +
-    "<dt>Más el " + RECARGO + " %</dt><dd>" + money(pl.recargo) + "</dd>" +
+  let h = '<dl class="pl"><dt>Monto prestado</dt><dd>' + money(monto) + "</dd>" +
+    "<dt>Más el " + (RECARGO * meses) + " %</dt><dd>" + money(pl.recargo) + "</dd>" +
     '<dt class="tt">Total a pagar</dt><dd class="tt">' + money(pl.total) + "</dd></dl>" +
     '<p class="pc"><b>' + pl.detalle + "</b></p>";
+  if (fecha) {
+    const hoy = ds(new Date());
+    if (fechaValida(freq, fecha, hoy, meses)) {
+      const q = interesAl(monto, freq, hoy, fecha, meses);
+      h += '<p class="pc">Si paga todo el <b>' + fmtKey(fecha) + "</b> (" + q.usados + " de " + q.largo + " días): interés " + money(q.interes) + ", total <b>" + money(monto + q.interes) + "</b>.</p>";
+    } else h += '<p class="err">Esa fecha debe ser después de hoy y dentro del plazo.</p>';
+  }
+  return h;
 }
 
 // Totales de un crédito. Los créditos viejos no tienen "total": se calcula cuota × cuotas y la última cuota es igual a las demás.
 const totalCredito = (c) => {
   if (c.freq === "unico") { // si se pasa de la fecha, el interés sigue subiendo hasta el 20 %
     const hoy = ds(new Date());
-    return +c.monto + (c.liquidado ? +c.monto * RECARGO / 100 : interesAl(+c.monto, c.plan, c.desde, hoy > c.inicio ? hoy : c.inicio).interes);
+    return +c.monto + (c.liquidado ? +c.monto * RECARGO / 100 * (c.meses || 1) : interesAl(+c.monto, c.plan, c.desde, hoy > c.inicio ? hoy : c.inicio, c.meses || 1).interes);
   }
   return c.total != null ? +c.total : (+c.cuota || 0) * (+c.cuotas || 0);
 };
@@ -74,9 +83,10 @@ function cobradoDe(c, pagos) { return schedule(c).reduce((a, k) => a + (pagos.in
 
 function montoForm() { const m = $("km"); return !m ? 0 : m.value === "otro" ? (+$("kmo").value.replace(/\D/g, "") || 0) : +m.value; }
 function paintPlan() {
-  const el = $("planBox"), m = $("km"), f = $("kf"), w = $("kmoWrap");
+  const el = $("planBox"), m = $("km"), f = $("kf"), w = $("kmoWrap"), z = $("kz"), u = $("kfu"), meses = z ? Number(z.value) || 1 : 1;
   if (w && m) w.hidden = m.value !== "otro";
-  if (el && m && f) el.innerHTML = planHtml(montoForm(), f.value, true);
+  if (f) [...f.options].forEach((o) => { o.textContent = { diario: "Diario", semanal: "Semanal", quincenal: "Quincenal" }[o.value] + ": " + (PLANES[o.value].cuotas * meses) + " cuotas"; });
+  if (el && m && f) el.innerHTML = planHtml(montoForm(), f.value, true, meses, u ? u.value : "");
 }
 const now = new Date();
 let view = { y: now.getFullYear(), m: now.getMonth() }, sel = ds(now);
@@ -266,31 +276,31 @@ function markPaid(c, k, paid) {
 
 // Liquidación anticipada: el 20 % se reparte entre los días del plan y solo se cobra el interés de los días usados.
 /* ---------- pago único en una fecha (interés solo por los días usados) ---------- */
-function interesAl(monto, plan, desde, k) {
-  const a = dayNum(desde), n = dayNum(k), recargo = monto * RECARGO / 100;
-  let usados = n - a, largo = plan === "quincenal" ? 30 : 28;
-  if (plan === "diario") { largo = PLANES.diario.cuotas; usados = 0; for (let i = a + 1; i <= n; i++) if ((i + 4) % 7 !== 0) usados++; }
+function interesAl(monto, plan, desde, k, meses = 1) {
+  const a = dayNum(desde), n = dayNum(k), recargo = monto * RECARGO / 100 * meses;
+  let usados = n - a, largo = (plan === "quincenal" ? 30 : 28) * meses;
+  if (plan === "diario") { largo = PLANES.diario.cuotas * meses; usados = 0; for (let i = a + 1; i <= n; i++) if ((i + 4) % 7 !== 0) usados++; }
   usados = Math.max(1, Math.min(usados, largo));
   return { usados, largo, recargo, interes: Math.min(recargo, Math.ceil(recargo * usados / largo / REDONDEO) * REDONDEO) };
 }
-function fechaValida(plan, k, desde = ds(new Date())) {
+function fechaValida(plan, k, desde = ds(new Date()), meses = 1) {
   if (!k || !PLANES[plan]) return false;
   let fin = dayNum(desde), c = 0;
-  if (plan !== "diario") fin += plan === "quincenal" ? 30 : 28; else while (c < PLANES.diario.cuotas) if ((++fin + 4) % 7 !== 0) c++;
+  if (plan !== "diario") fin += (plan === "quincenal" ? 30 : 28) * meses; else while (c < PLANES.diario.cuotas * meses) if ((++fin + 4) % 7 !== 0) c++;
   return dayNum(k) > dayNum(ds(new Date())) && dayNum(k) <= fin;
 }
-function creditoUnico(monto, plan, fecha, desde = ds(new Date())) {
-  const total = monto + interesAl(monto, plan, desde, fecha).interes;
-  return { freq: "unico", cuotas: 1, cuota: total, total, inicio: fecha, plan, desde };
+function creditoUnico(monto, plan, fecha, desde = ds(new Date()), meses = 1) {
+  const total = monto + interesAl(monto, plan, desde, fecha, meses).interes;
+  return { freq: "unico", cuotas: 1, cuota: total, total, inicio: fecha, plan, desde, meses };
 }
-function planTxt(c) { return c.freq === "unico" ? "pago único el " + fmtKey(c.inicio) : money(c.cuota) + " " + esc(c.freq); }
+function planTxt(c) { return (c.freq === "unico" ? "pago único el " + fmtKey(c.inicio) : money(c.cuota) + " " + esc(c.freq)) + ((c.meses || 1) === 2 ? ", 2 meses" : "") + (c.prenda === "con" ? ", con prenda" : c.prenda === "sin" ? ", sin prenda" : ""); }
 
 // Fecha que el cliente escogió en su página (llega en la nota de la solicitud).
 function fuHtml(s) {
   const m = String(s.nota || "").match(/Piensa pagar todo el (\d\d)\/(\d\d)\/(\d{4})/);
-  const k = m ? m[3] + "-" + m[2] + "-" + m[1] : "", v = fechaValida(s.freq, k) ? k : "";
+  const k = m ? m[3] + "-" + m[2] + "-" + m[1] : "", v = fechaValida(s.freq, k, ds(new Date()), s.meses || 1) ? k : "";
   return '<label for="sf-' + s.id + '">Paga todo en una fecha (opcional)</label><input id="sf-' + s.id + '" type="date" value="' + v + '">' +
-    (v ? "<small>Si apruebas hoy, ese día paga " + money(creditoUnico(+s.monto, s.freq, v).total) + ". Déjalo vacío para cobrar por cuotas.</small>" : "");
+    (v ? "<small>Si apruebas hoy, ese día paga " + money(creditoUnico(+s.monto, s.freq, v, ds(new Date()), s.meses || 1).total) + ". Déjalo vacío para cobrar por cuotas.</small>" : "");
 }
 
 async function fijarFecha(id) {
@@ -298,15 +308,15 @@ async function fijarFecha(id) {
   if (!c || c.liquidado || (c.pagos || []).length) return;
   const plan = c.plan || c.freq, desde = c.desde || ds(new Date(c.createdAt || Date.now()));
   const err = (m) => { const e = $("rerr"); if (e) e.textContent = m; };
-  if (!+c.monto || !fechaValida(plan, k, desde)) return err("Elige una fecha después de hoy y dentro del plazo del préstamo.");
-  const u = creditoUnico(+c.monto, plan, k, desde);
+  if (!+c.monto || !fechaValida(plan, k, desde, c.meses || 1)) return err("Elige una fecha después de hoy y dentro del plazo del préstamo.");
+  const u = creditoUnico(+c.monto, plan, k, desde, c.meses || 1);
   if (!confirm("¿" + c.clienteName + " paga todo el " + fmtKey(k) + ": " + money(u.total) + "? Esto reemplaza las cuotas.")) return;
   try { await updateDoc(credDoc(id), u); } catch (e) { err("No se pudo guardar. Inténtalo de nuevo."); }
 }
 
 function liqData(c, k) {
   if (c.freq === "unico") {
-    const monto = +c.monto, q = interesAl(monto, c.plan, c.desde, k);
+    const monto = +c.monto, q = interesAl(monto, c.plan, c.desde, k, c.meses || 1);
     return { ...q, descuento: q.recargo - q.interes, aPagar: monto + q.interes, pagado: 0, saldo: monto + q.interes };
   }
   const total = totalCredito(c), monto = +c.monto || total / (1 + RECARGO / 100), recargo = Math.max(0, total - monto);
@@ -475,6 +485,8 @@ function creditForm() {
     '<div id="newCli"><label for="kn">Nombre del cliente nuevo</label><input id="kn" maxlength="60"><div class="row"><div><label for="kp">Teléfono</label><input id="kp" type="tel" maxlength="20"></div><div><label for="kb">Barrio</label><input id="kb" maxlength="40"></div></div></div>' +
     '<div class="row"><div><label for="km">Monto prestado</label><select id="km" required><option value="">Elige el monto</option>' + MONTOS.map((m) => '<option value="' + m + '">' + money(m) + "</option>").join("") + '<option value="otro">Otro monto…</option></select></div><div><label for="kf">¿Cómo paga?</label><select id="kf"><option value="diario">' + PLANES.diario.largo + '</option><option value="semanal">' + PLANES.semanal.largo + '</option><option value="quincenal">' + PLANES.quincenal.largo + "</option></select></div></div>" +
     '<div id="kmoWrap" hidden><label for="kmo">Monto manual ($)</label><input id="kmo" type="text" inputmode="numeric" placeholder="Ej. 275.000"></div>' +
+    '<div class="row"><div><label for="kz">Plazo</label><select id="kz"><option value="1">1 mes (20 %)</option><option value="2">2 meses (20 % por mes)</option></select></div><div><label for="kpr">Prenda</label><select id="kpr" required><option value="">Elige</option><option value="con">Con prenda</option><option value="sin">Sin prenda</option></select></div></div>' +
+    '<label for="kfu">Paga todo en una fecha (opcional)</label><input id="kfu" type="date">' +
     '<div class="plan" id="planBox" aria-live="polite"></div>' +
     '<label for="ki">Primer cobro</label><input id="ki" type="date" required value="' + ds(new Date()) + '">' +
     '<p class="err" id="kerr"></p><p style="margin:12px 0 0"><button class="btn">Abrir crédito</button></p></form></div>';
@@ -550,13 +562,13 @@ function solView() {
 }
 
 function solCard(s) {
-  const pl = planPrestamo(+s.monto, s.freq, true), cl = clients.find((c) => c.id === s.clienteUid), tel = s.telefono || (cl && cl.phone) || "";
+  const pl = planPrestamo(+s.monto, s.freq, true, s.meses || 1), cl = clients.find((c) => c.id === s.clienteUid), tel = s.telefono || (cl && cl.phone) || "";
   const dia = new Date(); dia.setDate(dia.getDate() + ({ semanal: 7, quincenal: 15 }[s.freq] || 1));
   const wa = waUrl(tel, "Hola " + s.nombre + ", te escribimos de Servi Crédito por tu solicitud de " + money(s.monto) + ". Cualquier duda, escríbenos al " + WA_NEGOCIO_TXT + ".");
   return '<div class="sol"><div class="sh"><b>' + esc(s.nombre) + "</b>" + (cl && cl.listaNegra ? '<span class="tag t-negra"><i></i>Lista negra</span>' : "") + "</div>" +
     "<small>" + (tel ? '<a href="tel:' + esc(tel) + '">' + esc(tel) + "</a>" : "Sin teléfono") + (wa ? ' · <a href="' + esc(wa) + '" target="_blank" rel="noopener">WhatsApp</a>' : "") + "</small>" +
     (s.direccion ? "<small>" + esc(s.direccion) + "</small>" : "") +
-    "<div style=\"margin-top:6px\">Pide <b style=\"display:inline\">" + money(s.monto) + "</b>, pago " + esc(s.freq) + "</div>" +
+    "<div style=\"margin-top:6px\">Pide <b style=\"display:inline\">" + money(s.monto) + "</b>, pago " + esc(s.freq) + ((s.meses || 1) === 2 ? ", 2 meses" : "") + (s.prenda === "con" ? ", con prenda" : s.prenda === "sin" ? ", sin prenda" : "") + "</div>" +
     (pl ? "<small>Total a pagar " + money(pl.total) + ": " + esc(pl.detalle) + "</small>"
         : '<small style="color:var(--danger)">Esta solicitud no sigue la regla (monto válido y pago diario, semanal o quincenal). Puedes rechazarla.</small>') +
     (s.nota ? "<small>Nota: " + esc(s.nota) + "</small>" : "") +
@@ -583,23 +595,23 @@ function paintSolicitudes() {
 
 async function aprobarSolicitud(id) {
   const s = solicitudes.find((x) => x.id === id); if (!s || s.estado !== "pendiente") return;
-  const pl = planPrestamo(+s.monto, s.freq, true);
+  const meses = s.meses || 1, pl = planPrestamo(+s.monto, s.freq, true, meses);
   if (!pl) { note("Esta solicitud no sigue la regla de préstamos."); return; }
   const cl = clients.find((c) => c.id === s.clienteUid);
   if (cl && cl.listaNegra) { note("Este cliente está en la lista negra. Quítalo de ahí para aprobar el crédito."); return; }
   const inp = $("si-" + id), inicio = inp ? inp.value : "";
   if (!inicio) { note("Elige la fecha del primer cobro."); return; }
   const fu = $("sf-" + id) ? $("sf-" + id).value : "";
-  if (fu && !fechaValida(s.freq, fu)) { note("La fecha de pago único debe ser después de hoy y dentro del plazo."); return; }
-  const u = fu ? creditoUnico(+s.monto, s.freq, fu) : null;
+  if (fu && !fechaValida(s.freq, fu, ds(new Date()), meses)) { note("La fecha de pago único debe ser después de hoy y dentro del plazo."); return; }
+  const u = fu ? creditoUnico(+s.monto, s.freq, fu, ds(new Date()), meses) : null;
   if (!confirm("¿Aprobar " + money(s.monto) + " para " + s.nombre + "? Pagará " + money(u ? u.total : pl.total) + (u ? " el " + fmtKey(fu) : "") + ".")) return;
   try {
     const b = writeBatch(db), cref = doc(credCol());
     if (!cl) b.set(cliDoc(s.clienteUid), { name: s.nombre, phone: s.telefono || "", barrio: "", address: s.direccion || "", note: "", createdAt: Date.now(), creadoPor: user.uid, creadoPorName: myName(), origen: "solicitud" });
-    b.set(cref, { clienteId: s.clienteUid, clienteName: s.nombre, monto: +s.monto, cuota: pl.cuota, cuotas: pl.cuotas, total: pl.total, freq: s.freq, inicio, ...u, pagos: [], createdAt: Date.now(), creadoPor: user.uid, creadoPorName: myName(), solicitudId: id });
+    b.set(cref, { clienteId: s.clienteUid, clienteName: s.nombre, monto: +s.monto, cuota: pl.cuota, cuotas: pl.cuotas, total: pl.total, freq: s.freq, meses, prenda: s.prenda || "", inicio, ...u, pagos: [], createdAt: Date.now(), creadoPor: user.uid, creadoPorName: myName(), solicitudId: id });
     b.update(doc(db, "solicitudes", id), { estado: "aprobada", creditoId: cref.id, revisadaPor: user.uid, revisadaPorName: myName(), revisadaEn: Date.now() });
     await b.commit();
-    const msg = "Hola " + s.nombre + ", aprobamos tu solicitud de " + money(s.monto) + ". Con el " + RECARGO + " % pagas en total " + money(pl.total) + ": " + pl.detalle + ", desde el " + inicio.split("-").reverse().join("/") + ". Cualquier duda, escríbenos al " + WA_NEGOCIO_TXT + ".";
+    const msg = "Hola " + s.nombre + ", aprobamos tu solicitud de " + money(s.monto) + ". Con el " + (RECARGO * meses) + " % pagas en total " + money(pl.total) + ": " + pl.detalle + ", desde el " + inicio.split("-").reverse().join("/") + ". Cualquier duda, escríbenos al " + WA_NEGOCIO_TXT + ".";
     note("Solicitud aprobada. Crédito abierto para " + s.nombre + ".", waUrl(s.telefono || (cl && cl.phone), u ? "Hola " + s.nombre + ", aprobamos tu solicitud de " + money(s.monto) + ". Pagas todo el " + fmtKey(fu) + ": " + money(u.total) + "." : msg), "Avisar por WhatsApp");
   } catch (e) { note("No se pudo aprobar la solicitud. Revisa tu conexión y las reglas de Firestore."); }
 }
@@ -1117,8 +1129,11 @@ async function handleForm(f) {
   } else if (f === "credForm") {
     const sv = $("kc").value;
     try {
-      const monto = montoForm(), freq = $("kf").value, inicio = $("ki").value, pl = planPrestamo(monto, freq, true);
+      const monto = montoForm(), freq = $("kf").value, inicio = $("ki").value, meses = Number($("kz").value) || 1, prenda = $("kpr").value, fu = $("kfu").value, pl = planPrestamo(monto, freq, true, meses);
       if (!pl) { $("kerr").textContent = "Elige o escribe el monto prestado (mínimo $10.000)."; return; }
+      if (!prenda) { $("kerr").textContent = "Elige si el crédito es con prenda o sin prenda."; return; }
+      if (fu && !fechaValida(freq, fu, ds(new Date()), meses)) { $("kerr").textContent = "La fecha de pago debe ser después de hoy y dentro del plazo."; return; }
+      const u = fu ? creditoUnico(monto, freq, fu, ds(new Date()), meses) : null;
       let id = sv, name = "", tel = "";
       if (sv) {
         const cl = clients.find((c) => c.id === sv) || {};
@@ -1130,12 +1145,12 @@ async function handleForm(f) {
         const r = await addDoc(cliCol(), { name, phone: $("kp").value.trim(), barrio: $("kb").value.trim(), address: "", note: "", createdAt: Date.now(), creadoPor: user.uid, creadoPorName: myName() });
         id = r.id; tel = $("kp").value.trim();
       }
-      await addDoc(credCol(), { clienteId: id, clienteName: name, monto, cuota: pl.cuota, cuotas: pl.cuotas, total: pl.total, freq, inicio, pagos: [], createdAt: Date.now(), creadoPor: user.uid, creadoPorName: myName() });
-      ["km", "kmo", "kn", "kp", "kb"].forEach((i) => { $(i).value = ""; });
+      await addDoc(credCol(), { clienteId: id, clienteName: name, monto, cuota: pl.cuota, cuotas: pl.cuotas, total: pl.total, freq, meses, prenda, inicio, ...u, pagos: [], createdAt: Date.now(), creadoPor: user.uid, creadoPorName: myName() });
+      ["km", "kmo", "kn", "kp", "kb", "kfu"].forEach((i) => { $(i).value = ""; });
       $("kerr").textContent = "";
       paintPlan();
-      const msg = "Hola " + name + ", se abrió tu crédito de " + money(monto) + ". Con el " + RECARGO + " % pagas en total " + money(pl.total) + ": " + pl.detalle + ", desde el " + inicio.split("-").reverse().join("/") + ". Cualquier duda, escríbenos al " + WA_NEGOCIO_TXT + ".";
-      note("Crédito abierto para " + name + ".", waUrl(tel, msg), "Avisar por WhatsApp");
+      const msg = "Hola " + name + ", se abrió tu crédito de " + money(monto) + ". Con el " + (RECARGO * meses) + " % pagas en total " + money(pl.total) + ": " + pl.detalle + ", desde el " + inicio.split("-").reverse().join("/") + ". Cualquier duda, escríbenos al " + WA_NEGOCIO_TXT + ".";
+      note("Crédito abierto para " + name + ".", waUrl(tel, u ? "Hola " + name + ", se abrió tu crédito de " + money(monto) + ". Pagas todo el " + fmtKey(fu) + ": " + money(u.total) + "." : msg), "Avisar por WhatsApp");
     } catch (e) { note("No se pudo abrir el crédito. Inténtalo de nuevo."); }
   } else if (f === "secForm") {
     try {
@@ -1179,7 +1194,7 @@ async function onSubmit(ev) {
 app.addEventListener("submit", onSubmit);
 modalEl.addEventListener("submit", onSubmit);
 
-app.addEventListener("change", (ev) => { if (ev.target.id === "kc") paintCredSelect(); else if (ev.target.id === "kf" || ev.target.id === "km") paintPlan(); });
+app.addEventListener("change", (ev) => { if (ev.target.id === "kc") paintCredSelect(); else if (ev.target.id === "kf" || ev.target.id === "km" || ev.target.id === "kz" || ev.target.id === "kfu") paintPlan(); });
 app.addEventListener("input", (ev) => { if (ev.target.id === "kmo") paintPlan(); });
 
 app.addEventListener("input", (ev) => {
